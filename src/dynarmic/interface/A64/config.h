@@ -335,14 +335,15 @@ struct UserConfig {
     /// x86Sim: when non-zero, the block at this guest PC is emitted as a hand-written x86 objc_msgSend
     /// cache probe (no A64 translate, no CallSVC). Hits FastDispatch to the IMP; misses go to uncached.
     std::uint64_t inline_objc_msgsend = 0;
+    std::uint64_t inline_objc_msgsend_super2 = 0;
     std::uint64_t inline_objc_uncached = 0;
     std::uint64_t inline_objc_tagged = 0;
     /// Optional atomic hit/miss counters (64-bit) updated with lock inc from the probe.
     std::uint64_t* inline_objc_hit_counter = nullptr;
     std::uint64_t* inline_objc_miss_counter = nullptr;
 
-    /// x86Sim PR #73: hand-written inline x86 ObjC ARC & TLV entry blocks (iOS 27.2 libobjc/libdyld).
-    /// 0 = disabled. Fallbacks jump to entry + 8 (retain/release) or entry + 4 (*ReturnValue / tlv).
+    /// x86Sim PR #73/#76: hand-written inline x86 ObjC ARC, TLV & dispatch_once entry blocks.
+    /// 0 = disabled. Fallbacks jump to entry + 8 (retain/release) or entry + 4 (*ReturnValue / tlv / dispatch_once).
     std::array<std::uint64_t, 29> inline_objc_retain_x{};
     std::array<std::uint64_t, 29> inline_objc_release_x{};
     std::uint64_t inline_objc_retain = 0;
@@ -351,6 +352,11 @@ struct UserConfig {
     std::uint64_t inline_objc_claim_rv = 0;
     std::uint64_t inline_objc_retain_autorelease_rv = 0;
     std::uint64_t inline_tlv_get_addr = 0;
+    std::uint32_t inline_tlv_w0 = 0;
+    std::uint64_t inline_dispatch_once = 0;
+    std::uint32_t inline_dispatch_once_w0 = 0;
+    std::uint64_t inline_dispatch_once_f = 0;
+    std::uint32_t inline_dispatch_once_f_w0 = 0;
     /// x86Sim PR #74: hand-written inline x86-64 libsystem_platform memmove/memcpy/bzero (fixed stub PCs).
     std::uint64_t inline_platform_memmove = 0;
     std::uint64_t inline_platform_memcpy = 0;

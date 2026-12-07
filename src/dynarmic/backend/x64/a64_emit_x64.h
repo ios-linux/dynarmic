@@ -72,9 +72,9 @@ public:
     BlockDescriptor Emit(IR::Block& block);
 
     /// x86Sim: emit a hand-written x86 objc_msgSend cache probe for conf.inline_objc_*.
-    BlockDescriptor EmitInlineObjCMsgSend(IR::LocationDescriptor descriptor);
+    BlockDescriptor EmitInlineObjCMsgSend(IR::LocationDescriptor descriptor, bool is_super2 = false);
 
-    /// x86Sim PR #73/#74: hand-written inline x86 ObjC ARC, TLV & platform memmove/bzero entry blocks.
+    /// x86Sim PR #73/#74/#76: hand-written inline x86 ObjC ARC, TLV, dispatch_once & platform memmove/bzero entry blocks.
     enum class InlineArcKind : u8 {
         None,
         RetainX,
@@ -83,6 +83,8 @@ public:
         ClaimRV,
         RetainAutoreleaseRV,
         TlvGetAddr,
+        DispatchOnce,
+        DispatchOnceF,
         PlatformMemmove,
         PlatformBzero,
     };

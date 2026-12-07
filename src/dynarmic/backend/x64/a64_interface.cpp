@@ -565,6 +565,7 @@ public:
     bool WantInterpret(IR::LocationDescriptor loc, bool translating) {
         const A64::LocationDescriptor l{loc};
         if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend ||
+            (conf.inline_objc_msgsend_super2 != 0 && l.PC() == conf.inline_objc_msgsend_super2) ||
             emitter.MatchInlineArc(l.PC()).kind != A64EmitX64::InlineArcKind::None ||
             emitter.InStaticImage(loc)) {
             return false;  // (an AOT image block not registered yet: GetBlock's locked path registers it)
@@ -780,10 +781,12 @@ private:
 
             // JIT Compile (unlocked when shared): MemoryReadCode must not need the shared mutex.
             const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
-            // x86Sim: hand-written objc_msgSend probe (no IR translate / no CallSVC).
+            // x86Sim: hand-written objc_msgSend / objc_msgSendSuper2 probe (no IR translate / no CallSVC).
             if (conf.inline_objc_msgsend != 0) {
                 const A64::LocationDescriptor want{current_location};
-                if (want.PC() == conf.inline_objc_msgsend && !want.SingleStepping()) {
+                const bool is_msg = want.PC() == conf.inline_objc_msgsend;
+                const bool is_super2 = conf.inline_objc_msgsend_super2 != 0 && want.PC() == conf.inline_objc_msgsend_super2;
+                if ((is_msg || is_super2) && !want.SingleStepping()) {
                     if (conf.shared_translations) {
                         lock.lock();
                         if (auto block = emitter.GetBasicBlock(current_location))
@@ -793,7 +796,7 @@ private:
                             continue;
                         }
                     }
-                    const auto descriptor = emitter.EmitInlineObjCMsgSend(current_location);
+                    const auto descriptor = emitter.EmitInlineObjCMsgSend(current_location, is_super2);
                     if (conf.shared_translations) {
                         shared->stats.blocks++;
                         shared->stats.guest_instructions += 8;

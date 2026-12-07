@@ -429,7 +429,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 // x86Sim: hand-written objc_msgSend cache probe matching iOS 27.0 sim libobjcMsgSend
 // (isa mask 0x7ffffffffffff8, cache at class+0x10, HIGH_16_BIG_ADDRS, bucket {imp^class, sel},
 // post-index ldp #-16). One x86 block; hit → FastDispatch to IMP; miss → uncached; nil → LR.
-A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescriptor location) {
+A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescriptor location, bool is_super2) {
     ASSERT(conf.inline_objc_msgsend != 0);
     ASSERT(conf.inline_objc_uncached != 0);
 
@@ -457,24 +457,40 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     Xbyak::Label nil_path, tagged_path, miss_path, hit_path, wrap_setup, wrap_loop, probe_loop;
     constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
 
-    // rax = obj (x0), rcx = sel (x1)
-    LoadGuestX(rax, 0);
-    LoadGuestX(rcx, 1);
+    if (is_super2) {
+        // objc_msgSendSuper2(struct objc_super *super, SEL op, ...):
+        //   ldp x0, x16, [x0]; ldr x16, [x16, #8]; mov x15, x16
+        LoadGuestX(rax, 0);
+        LoadGuestX(rcx, 1);
+        code.mov(rbx, kTbi);
+        code.and_(rax, rbx);
+        code.mov(rdx, qword[rax + 8]);  // cur_cls = super->super_class
+        code.mov(rax, qword[rax]);      // receiver = super->receiver
+        StoreGuestX(0, rax);
+        code.and_(rdx, rbx);
+        code.mov(rdx, qword[rdx + 8]);  // super_cls = cur_cls->superclass
+        StoreGuestX(15, rdx);
+        StoreGuestX(16, rdx);
+    } else {
+        // rax = obj (x0), rcx = sel (x1)
+        LoadGuestX(rax, 0);
+        LoadGuestX(rcx, 1);
 
-    code.test(rax, rax);
-    code.jz(nil_path, Near);
-    code.test(rax, rax);
-    code.js(tagged_path, Near);  // MSB set ⇒ tagged
+        code.test(rax, rax);
+        code.jz(nil_path, Near);
+        code.test(rax, rax);
+        code.js(tagged_path, Near);  // MSB set ⇒ tagged
 
-    // cls = *obj & isa_mask (TBI on the object pointer). Masks >32-bit need a register.
-    code.mov(rdx, rax);
-    code.mov(rbx, kTbi);
-    code.and_(rdx, rbx);
-    code.mov(rdx, qword[rdx]);  // raw isa
-    code.mov(rbx, kIsaMask);
-    code.and_(rdx, rbx);        // class
-    StoreGuestX(15, rdx);  // x15 = class
-    StoreGuestX(16, rdx);  // x16 = class
+        // cls = *obj & isa_mask (TBI on the object pointer). Masks >32-bit need a register.
+        code.mov(rdx, rax);
+        code.mov(rbx, kTbi);
+        code.and_(rdx, rbx);
+        code.mov(rdx, qword[rdx]);  // raw isa
+        code.mov(rbx, kIsaMask);
+        code.and_(rdx, rbx);        // class
+        StoreGuestX(15, rdx);  // x15 = class
+        StoreGuestX(16, rdx);  // x16 = class
+    }
 
     // cache = *(class+0x10); buckets = cache & mask48; mask = cache >> 48
     code.mov(r8, qword[rdx + kCacheOffset]);
@@ -556,36 +572,38 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         code.ReturnFromRunCode();
     }
 
-    code.L(tagged_path);
-    if (conf.inline_objc_miss_counter) {
-        EmitMovAbs64(rbx, reinterpret_cast<u64>(conf.inline_objc_miss_counter), RelocKind::ObjcMissCounter);
-        code.lock();
-        code.inc(qword[rbx]);
-    }
-    code.mov(rax, conf.inline_objc_tagged ? conf.inline_objc_tagged : conf.inline_objc_uncached);
-    code.mov(qword[r15 + JSO(pc)], rax);
-    code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
-    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
-        code.jmp(terminal_handler_fast_dispatch_hint);
-    } else {
-        code.ReturnFromRunCode();
-    }
+    if (!is_super2) {
+        code.L(tagged_path);
+        if (conf.inline_objc_miss_counter) {
+            EmitMovAbs64(rbx, reinterpret_cast<u64>(conf.inline_objc_miss_counter), RelocKind::ObjcMissCounter);
+            code.lock();
+            code.inc(qword[rbx]);
+        }
+        code.mov(rax, conf.inline_objc_tagged ? conf.inline_objc_tagged : conf.inline_objc_uncached);
+        code.mov(qword[r15 + JSO(pc)], rax);
+        code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
+        if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+            code.jmp(terminal_handler_fast_dispatch_hint);
+        } else {
+            code.ReturnFromRunCode();
+        }
 
-    code.L(nil_path);
-    // Match Apple nil msgSend: x0=0, x1=0, d0–d3=0, return to LR
-    code.xor_(eax, eax);
-    StoreGuestX(0, rax);
-    StoreGuestX(1, rax);
-    for (size_t i = 0; i < 4; i++) {
-        code.mov(qword[r15 + vec_off(i)], u64(0));
-        code.mov(qword[r15 + vec_off(i) + 8], u64(0));
+        code.L(nil_path);
+        // Match Apple nil msgSend: x0=0, x1=0, d0–d3=0, return to LR
+        code.xor_(eax, eax);
+        StoreGuestX(0, rax);
+        StoreGuestX(1, rax);
+        for (size_t i = 0; i < 4; i++) {
+            code.mov(qword[r15 + vec_off(i)], u64(0));
+            code.mov(qword[r15 + vec_off(i) + 8], u64(0));
+        }
+        LoadGuestX(rax, 30);
+        code.mov(qword[r15 + JSO(pc)], rax);
+        code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
+        block_sets_fpcr = false;
+        EmitTerminalImpl(IR::Term::PopRSBHint{}, location, false);
+        block_sets_fpcr = true;
     }
-    LoadGuestX(rax, 30);
-    code.mov(qword[r15 + JSO(pc)], rax);
-    code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
-    block_sets_fpcr = false;
-    EmitTerminalImpl(IR::Term::PopRSBHint{}, location, false);
-    block_sets_fpcr = true;
 
     code.int3();
 
@@ -594,7 +612,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     // Cover a small window so IC IVAU near the entry still finds us.
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), descriptor.PC() + 7);
     block_ranges.AddRange(range, descriptor);
-    PerfMapRegister(entrypoint, code.getCurr(), "a64_inline_objc_msgSend");
+    PerfMapRegister(entrypoint, code.getCurr(), is_super2 ? "a64_inline_objc_msgSendSuper2" : "a64_inline_objc_msgSend");
     auto bd = RegisterBlock(descriptor, entrypoint, size);
     block_descriptors.find(descriptor).value().persistable = 1;
     return bd;
@@ -608,6 +626,8 @@ A64EmitX64::InlineArcMatch A64EmitX64::MatchInlineArc(u64 pc) const {
     if (pc == conf.inline_objc_retain) return {InlineArcKind::RetainX, 0};
     if (pc == conf.inline_objc_release) return {InlineArcKind::ReleaseX, 0};
     if (pc == conf.inline_tlv_get_addr) return {InlineArcKind::TlvGetAddr, 0};
+    if (pc == conf.inline_dispatch_once) return {InlineArcKind::DispatchOnce, 0};
+    if (pc == conf.inline_dispatch_once_f) return {InlineArcKind::DispatchOnceF, 0};
     if (pc == conf.inline_platform_memmove || pc == conf.inline_platform_memcpy) return {InlineArcKind::PlatformMemmove, 0};
     if (pc == conf.inline_platform_bzero) return {InlineArcKind::PlatformBzero, 0};
     for (int i = 0; i < 29; i++) {
@@ -940,13 +960,98 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         emit_ret();
 
         code.L(slow_path);
-        // Replay `ldr x1, [x0, #8]` (+0x00) and jump to entry_pc + 4.
+        // PR #76: replay the verified w[0] opcode of _tlv_get_addr before resuming at entry_pc + 4.
+        const u32 w0 = conf.inline_tlv_w0;
+        if (w0 == 0xd503237fu || w0 == 0xd503245fu) {
+            // pacibsp / bti c: no-op on non-PAC/BTI guest
+        } else if ((w0 & 0xffffffe0u) == 0xd53bd060u) {
+            // mrs xR, tpidrro_el0
+            const int rt = static_cast<int>(w0 & 31u);
+            if (rt != 31) {
+                emit_load_tsd(rcx);
+                StoreGuestX(rt, rcx);
+            }
+        } else if ((w0 & 0xffffffe0u) == 0xf9400400u) {
+            // ldr xR, [x0, #8]
+            const int rt = static_cast<int>(w0 & 31u);
+            LoadGuestX(rdi, 0);
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rcx, qword[rsi + 8]);
+            if (rt != 31) StoreGuestX(rt, rcx);
+        } else if ((w0 & 0xffff83e0u) == 0xa9408000u) {
+            // ldp xRt, xRt2, [x0, #8]
+            const int rt = static_cast<int>(w0 & 31u);
+            const int rt2 = static_cast<int>((w0 >> 10) & 31u);
+            LoadGuestX(rdi, 0);
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rcx, qword[rsi + 8]);
+            code.mov(rdx, qword[rsi + 16]);
+            if (rt != 31) StoreGuestX(rt, rcx);
+            if (rt2 != 31) StoreGuestX(rt2, rdx);
+        }
+        emit_fallback(entry_pc + 4);
+    } else if (match.kind == InlineArcKind::DispatchOnce || match.kind == InlineArcKind::DispatchOnceF) {
+        perf_name = (match.kind == InlineArcKind::DispatchOnce) ? "a64_inline_dispatch_once" : "a64_inline_dispatch_once_f";
+        Xbyak::Label slow_path;
+        // Fast path: DLOCK_ONCE_DONE == ~0l (-1). Plain x86-64 aligned load has acquire semantics (TSO).
         LoadGuestX(rdi, 0);
         code.mov(rsi, rdi);
         code.mov(rbx, kTbi);
         code.and_(rsi, rbx);
-        code.mov(rcx, qword[rsi + 8]);
-        StoreGuestX(1, rcx);
+        code.cmp(qword[rsi], -1);
+        code.jne(slow_path, Near);
+        emit_ret();
+
+        code.L(slow_path);
+        const u32 w0 = (match.kind == InlineArcKind::DispatchOnce) ? conf.inline_dispatch_once_w0 : conf.inline_dispatch_once_f_w0;
+        if (w0 == 0xd503237fu || w0 == 0xd503245fu) {
+            // pacibsp / bti c
+        } else if ((w0 & 0xffffffe0u) == 0xc8dffc00u || (w0 & 0xffffffe0u) == 0xf9400000u) {
+            // ldar xR, [x0] or ldr xR, [x0]
+            const int rt = static_cast<int>(w0 & 31u);
+            LoadGuestX(rdi, 0);
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rcx, qword[rsi]);
+            if (rt != 31) StoreGuestX(rt, rcx);
+        } else if ((w0 & 0xffc003ffu) == 0xd10003ffu) {
+            // sub sp, sp, #imm12 (sh=0)
+            const u32 imm = (w0 >> 10) & 0xfffu;
+            LoadGuestX(rax, 31);
+            code.sub(rax, imm);
+            StoreGuestX(31, rax);
+        } else if ((w0 & 0xffc003e0u) == 0xa98003e0u) {
+            // stp xRt, xRt2, [sp, #simm7]! (pre-index)
+            const int rt = static_cast<int>(w0 & 31u);
+            const int rt2 = static_cast<int>((w0 >> 10) & 31u);
+            const int32_t simm7 = static_cast<int32_t>((w0 >> 15) << 25) >> 25;
+            const int32_t off = simm7 * 8;
+            LoadGuestX(rax, 31);
+            code.add(rax, off);
+            StoreGuestX(31, rax);
+            code.mov(rbx, kTbi);
+            code.and_(rax, rbx);
+            if (rt == 31) code.xor_(ecx, ecx);
+            else LoadGuestX(rcx, rt);
+            code.mov(qword[rax], rcx);
+            if (rt2 == 31) code.xor_(edx, edx);
+            else LoadGuestX(rdx, rt2);
+            code.mov(qword[rax + 8], rdx);
+        } else if ((w0 & 0xffe0ffe0u) == 0xaa0003e0u) {
+            // mov xRd, xRm (orr xRd, xzr, xRm)
+            const int rd = static_cast<int>(w0 & 31u);
+            const int rm = static_cast<int>((w0 >> 16) & 31u);
+            if (rd != 31) {
+                if (rm == 31) code.xor_(ecx, ecx);
+                else LoadGuestX(rcx, rm);
+                StoreGuestX(rd, rcx);
+            }
+        }
         emit_fallback(entry_pc + 4);
     } else if (match.kind == InlineArcKind::PlatformMemmove) {
         perf_name = "a64_inline_platform_memmove";
