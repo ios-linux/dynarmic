@@ -630,6 +630,9 @@ A64EmitX64::InlineArcMatch A64EmitX64::MatchInlineArc(u64 pc) const {
     if (pc == conf.inline_dispatch_once_f) return {InlineArcKind::DispatchOnceF, 0};
     if (pc == conf.inline_platform_memmove || pc == conf.inline_platform_memcpy) return {InlineArcKind::PlatformMemmove, 0};
     if (pc == conf.inline_platform_bzero) return {InlineArcKind::PlatformBzero, 0};
+    if (pc == conf.inline_pthread_mutex_lock) return {InlineArcKind::PthreadMutexLock, 0};
+    if (pc == conf.inline_pthread_mutex_unlock) return {InlineArcKind::PthreadMutexUnlock, 0};
+    if (pc == conf.inline_pthread_mutex_trylock) return {InlineArcKind::PthreadMutexTrylock, 0};
     for (int i = 0; i < 29; i++) {
         if (conf.inline_objc_retain_x[i] == pc) return {InlineArcKind::RetainX, i};
         if (conf.inline_objc_release_x[i] == pc) return {InlineArcKind::ReleaseX, i};
@@ -951,16 +954,27 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         code.mov(rsi, rdi);
         code.mov(rbx, kTbi);
         code.and_(rsi, rbx);
-        code.mov(rcx, qword[rsi + 8]);   // key
-        code.mov(rax, qword[r8 + rcx * 8]);  // TSD[key]
-        code.test(rax, rax);
-        code.jz(slow_path, Near);  // lazy TLS alloc -> guest fallback
-        code.add(rax, qword[rsi + 16]);  // + offset
+        // iOS 27.2 arm64 compact TLV descriptor: uint32_t key @ +8, uint32_t offset @ +12.
+        const bool compact32 = (conf.inline_tlv_w0 & 0xffffffe0u) == 0xb9400800u;
+        if (compact32) {
+            code.mov(ecx, dword[rsi + 8]);       // zero-extends uint32_t key -> rcx
+            code.mov(rax, qword[r8 + rcx * 8]);  // TSD[key]
+            code.test(rax, rax);
+            code.jz(slow_path, Near);            // lazy TLS alloc -> guest fallback
+            code.mov(edx, dword[rsi + 12]);      // zero-extends uint32_t offset -> rdx
+            code.add(rax, rdx);
+        } else {
+            code.mov(rcx, qword[rsi + 8]);       // 64-bit key
+            code.mov(rax, qword[r8 + rcx * 8]);  // TSD[key]
+            code.test(rax, rax);
+            code.jz(slow_path, Near);            // lazy TLS alloc -> guest fallback
+            code.add(rax, qword[rsi + 16]);      // + 64-bit offset
+        }
         StoreGuestX(0, rax);
         emit_ret();
 
         code.L(slow_path);
-        // PR #76: replay the verified w[0] opcode of _tlv_get_addr before resuming at entry_pc + 4.
+        // PR #76/#79: replay the verified w[0] opcode of _tlv_get_addr before resuming at entry_pc + 4.
         const u32 w0 = conf.inline_tlv_w0;
         if (w0 == 0xd503237fu || w0 == 0xd503245fu) {
             // pacibsp / bti c: no-op on non-PAC/BTI guest
@@ -971,6 +985,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
                 emit_load_tsd(rcx);
                 StoreGuestX(rt, rcx);
             }
+        } else if ((w0 & 0xffffffe0u) == 0xb9400800u) {
+            // ldr wR, [x0, #8] (zero-extends to xR)
+            const int rt = static_cast<int>(w0 & 31u);
+            LoadGuestX(rdi, 0);
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(ecx, dword[rsi + 8]);
+            if (rt != 31) StoreGuestX(rt, rcx);
         } else if ((w0 & 0xffffffe0u) == 0xf9400400u) {
             // ldr xR, [x0, #8]
             const int rt = static_cast<int>(w0 & 31u);
@@ -1042,6 +1065,14 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             if (rt2 == 31) code.xor_(edx, edx);
             else LoadGuestX(rdx, rt2);
             code.mov(qword[rax + 8], rdx);
+        } else if (w0 == 0xf9400822u) {
+            // ldr x2, [x1, #16] (_dispatch_once block invoke pointer)
+            LoadGuestX(rdi, 1);
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rcx, qword[rsi + 16]);
+            StoreGuestX(2, rcx);
         } else if ((w0 & 0xffe0ffe0u) == 0xaa0003e0u) {
             // mov xRd, xRm (orr xRd, xzr, xRm)
             const int rd = static_cast<int>(w0 & 31u);
@@ -1145,6 +1176,101 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         code.jnz(bz1);
         code.L(done);
         emit_ret();
+    } else if (match.kind == InlineArcKind::PthreadMutexLock || match.kind == InlineArcKind::PthreadMutexTrylock) {
+        perf_name = (match.kind == InlineArcKind::PthreadMutexLock) ? "a64_inline_pthread_mutex_lock" : "a64_inline_pthread_mutex_trylock";
+        Xbyak::Label slow_path;
+        // Bit-exact Darling PTHREAD_MUTEX_NORMAL FIRSTFIT uncontended acquire (Inv 141).
+        LoadGuestX(rdi, 0);
+        code.mov(rbx, kTbi);
+        code.and_(rdi, rbx);
+        code.test(rdi, rdi);
+        code.jz(slow_path, Near);
+
+        emit_load_tsd(r8);
+        code.test(r8, r8);
+        code.jz(slow_path, Near);
+        code.mov(r9, qword[r8 + 765 * 8]);       // kSelfTidSlot = 765 (pthread_threadid_np)
+        code.test(r9, r9);
+        code.jz(slow_path, Near);
+
+        code.cmp(qword[rdi], 0x4d55545a);        // _PTHREAD_MUTEX_SIG_fast ('MUTZ')
+        code.jne(slow_path, Near);
+        code.mov(eax, dword[rdi + 0x0c]);        // mtxopts.value
+        code.mov(ecx, eax);
+        code.and_(ecx, 0x1c0);                   // policy field (bits 6..8)
+        code.cmp(ecx, 0x80);                     // strictly FIRSTFIT (2)
+        code.jne(slow_path, Near);
+        code.test(eax, 0x4000);                  // !ulock
+        code.jnz(slow_path, Near);
+
+        code.lea(rcx, ptr[rdi + 0x27]);          // seqaddr = (mutex + 0x27) & ~7
+        code.and_(rcx, -8);
+        code.lea(rsi, ptr[rdi + 0x1f]);          // tidaddr = (mutex + 0x1f) & ~7
+        code.and_(rsi, -8);
+
+        code.mov(rax, qword[rcx]);               // oldseq = {lgenval, ugenval}
+        code.test(al, 0x02);                     // PTH_RWL_EBIT?
+        code.jnz(slow_path, Near);
+        code.mov(rdx, rax);
+        code.or_(rdx, 0x02);
+        code.lock();
+        code.cmpxchg(qword[rcx], rdx);
+        code.jne(slow_path, Near);               // contention -> delegate untouched to Darling
+
+        code.mov(qword[rsi], r9);                // *tidaddr = selfid
+        code.xor_(eax, eax);
+        StoreGuestX(0, rax);
+        emit_ret();
+
+        code.L(slow_path);
+        emit_fallback(entry_pc + 4);             // 3-word stub: [nop, svc #slow, ret]
+    } else if (match.kind == InlineArcKind::PthreadMutexUnlock) {
+        perf_name = "a64_inline_pthread_mutex_unlock";
+        Xbyak::Label slow_path;
+        // Bit-exact Darling PTHREAD_MUTEX_NORMAL FIRSTFIT uncontended release (Inv 141).
+        LoadGuestX(rdi, 0);
+        code.mov(rbx, kTbi);
+        code.and_(rdi, rbx);
+        code.test(rdi, rdi);
+        code.jz(slow_path, Near);
+
+        code.cmp(qword[rdi], 0x4d55545a);        // _PTHREAD_MUTEX_SIG_fast ('MUTZ')
+        code.jne(slow_path, Near);
+        code.mov(eax, dword[rdi + 0x0c]);
+        code.mov(ecx, eax);
+        code.and_(ecx, 0x1c0);
+        code.cmp(ecx, 0x80);                     // strictly FIRSTFIT (2)
+        code.jne(slow_path, Near);
+        code.test(eax, 0x4000);                  // !ulock
+        code.jnz(slow_path, Near);
+
+        code.lea(rcx, ptr[rdi + 0x27]);          // seqaddr
+        code.and_(rcx, -8);
+        code.lea(rsi, ptr[rdi + 0x1f]);          // tidaddr
+        code.and_(rsi, -8);
+
+        code.mov(rax, qword[rcx]);               // oldseq
+        code.test(al, 0x02);                     // must hold PTH_RWL_EBIT
+        code.jz(slow_path, Near);
+        code.mov(r8, rax);
+        code.shr(r8, 32);                        // ugenval
+        code.xor_(r8.cvt32(), eax);              // lgenval ^ ugenval
+        code.test(r8.cvt32(), 0xffffff00u);      // diff_genseq != 0 (waiters)?
+        code.jnz(slow_path, Near);
+
+        code.mov(qword[rsi], 0);                 // clear owner while still holding E-bit
+        code.mov(rdx, rax);
+        code.and_(rdx, -3);                      // clear PTH_RWL_EBIT (~2)
+        code.lock();
+        code.cmpxchg(qword[rcx], rdx);
+        code.jne(slow_path, Near);               // waiter arrived -> still holds E-bit, Darling wakes it
+
+        code.xor_(eax, eax);
+        StoreGuestX(0, rax);
+        emit_ret();
+
+        code.L(slow_path);
+        emit_fallback(entry_pc + 4);             // 3-word stub: [nop, svc #slow, ret]
     }
 
     code.int3();

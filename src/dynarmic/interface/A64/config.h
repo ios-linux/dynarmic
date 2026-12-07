@@ -361,6 +361,10 @@ struct UserConfig {
     std::uint64_t inline_platform_memmove = 0;
     std::uint64_t inline_platform_memcpy = 0;
     std::uint64_t inline_platform_bzero = 0;
+    /// x86Sim PR #79: hand-written inline x86-64 libsystem_pthread mutex lock/unlock/trylock (fixed 3-word stub PCs).
+    std::uint64_t inline_pthread_mutex_lock = 0;
+    std::uint64_t inline_pthread_mutex_unlock = 0;
+    std::uint64_t inline_pthread_mutex_trylock = 0;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

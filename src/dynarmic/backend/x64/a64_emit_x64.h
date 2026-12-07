@@ -87,6 +87,9 @@ public:
         DispatchOnceF,
         PlatformMemmove,
         PlatformBzero,
+        PthreadMutexLock,
+        PthreadMutexUnlock,
+        PthreadMutexTrylock,
     };
     struct InlineArcMatch {
         InlineArcKind kind = InlineArcKind::None;
