@@ -90,10 +90,13 @@ public:
         PthreadMutexLock,
         PthreadMutexUnlock,
         PthreadMutexTrylock,
+        Hook,
     };
     struct InlineArcMatch {
         InlineArcKind kind = InlineArcKind::None;
         int reg = 0;
+        A64::UserConfig::InlineHookKind hook_kind = A64::UserConfig::InlineHookKind::None;
+        u64 slow_pc = 0;
     };
     InlineArcMatch MatchInlineArc(u64 pc) const;
     BlockDescriptor EmitInlineObjCArc(IR::LocationDescriptor descriptor, InlineArcMatch match);

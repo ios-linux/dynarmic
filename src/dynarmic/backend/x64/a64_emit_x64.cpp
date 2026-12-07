@@ -633,6 +633,14 @@ A64EmitX64::InlineArcMatch A64EmitX64::MatchInlineArc(u64 pc) const {
     if (pc == conf.inline_pthread_mutex_lock) return {InlineArcKind::PthreadMutexLock, 0};
     if (pc == conf.inline_pthread_mutex_unlock) return {InlineArcKind::PthreadMutexUnlock, 0};
     if (pc == conf.inline_pthread_mutex_trylock) return {InlineArcKind::PthreadMutexTrylock, 0};
+    if (conf.inline_hooks && conf.inline_hook_count) {
+        const std::size_t n = __atomic_load_n(conf.inline_hook_count, __ATOMIC_ACQUIRE);
+        for (std::size_t i = 0; i < n; i++) {
+            if (conf.inline_hooks[i].entry_pc == pc) {
+                return {InlineArcKind::Hook, 0, conf.inline_hooks[i].kind, conf.inline_hooks[i].slow_pc};
+            }
+        }
+    }
     for (int i = 0; i < 29; i++) {
         if (conf.inline_objc_retain_x[i] == pc) return {InlineArcKind::RetainX, i};
         if (conf.inline_objc_release_x[i] == pc) return {InlineArcKind::ReleaseX, i};
@@ -1271,6 +1279,451 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
 
         code.L(slow_path);
         emit_fallback(entry_pc + 4);             // 3-word stub: [nop, svc #slow, ret]
+    } else if (match.kind == InlineArcKind::Hook) {
+        using HK = A64::UserConfig::InlineHookKind;
+        constexpr u64 kGheapLo = 0x300000000ull;
+        constexpr u64 kGheapNumChunks = 0xCC00ull;
+        constexpr u64 kGheapFreeMagic = 0x5f2c8e1d0a7b4f63ull;
+        constexpr u32 kGheapMaxSmall = 32768u;
+        constexpr u32 kGheapFastFreeMaxZero = 1024u;
+        constexpr int kHeapTsdOff = 767 * 8;     // kHeapTsdSlot = 767 (+6136)
+        constexpr int kMachSelfTsdOff = 3 * 8;   // TSD[3] (+24): mach_thread_self (bit 0 == 1)
+
+        // Helper: check rdi (zone) == *tc->default_zone || (zone != 0 && zone->malloc == default_zone->malloc)
+        // Clobbers r10, r11; preserves r8 (tc), rdi (zone).
+        auto emit_check_zone = [&](Xbyak::Label& slow_path, bool allow_null) {
+            Xbyak::Label zone_ok;
+            code.mov(r10, qword[r8 + 512]);      // &g_default_zone
+            code.mov(r10, qword[r10]);           // default_zone
+            code.cmp(rdi, r10);
+            code.je(zone_ok, Near);
+            code.test(rdi, rdi);
+            if (allow_null) {
+                code.jz(zone_ok, Near);
+            } else {
+                code.jz(slow_path, Near);
+            }
+            code.mov(r11, qword[rdi + 24]);      // zone->malloc (Z_MALLOC = 3)
+            code.cmp(r11, qword[r10 + 24]);      // default_zone->malloc
+            code.jne(slow_path, Near);
+            code.L(zone_ok);
+        };
+
+        // Helper: pop a zeroed small block of size `rcx` from `r8` (Cache*). Clobbers rax, rdx, rsi, rcx.
+        auto emit_gheap_pop = [&](Xbyak::Label& slow_path) {
+            code.cmp(rcx, kGheapMaxSmall);
+            code.ja(slow_path, Near);
+            code.lea(rax, ptr[rcx + 15]);
+            code.shr(rax, 4);                    // q = (size + 15) >> 4
+            code.mov(rdx, qword[r8 + 480]);      // g_class_of
+            code.movzx(edx, code.byte[rdx + rax]); // c = class_of[q]
+            code.mov(rax, qword[r8 + rdx * 8]);  // b = tc->head[c]
+            code.test(rax, rax);
+            code.jz(slow_path, Near);
+            code.mov(rsi, qword[rax]);           // b->next
+            code.mov(qword[r8 + rdx * 8], rsi);  // tc->head[c] = b->next
+            code.dec(dword[r8 + 320 + rdx * 4]); // tc->count[c]--
+            code.xor_(ecx, ecx);
+            code.mov(qword[rax], rcx);           // clear FreeBlock.next
+            code.mov(qword[rax + 8], rcx);       // clear FreeBlock.magic
+            StoreGuestX(0, rax);
+            emit_ret();
+        };
+
+        // Helper: push small block `rdi` (already TBI-masked, non-null) to `r8` (Cache*) with rep stosq zeroing.
+        auto emit_gheap_free = [&](Xbyak::Label& slow_path) {
+            code.mov(rax, kGheapLo);
+            code.mov(rcx, rdi);
+            code.sub(rcx, rax);
+            code.jb(slow_path, Near);            // p < kLo
+            code.shr(rcx, 20);                   // chunk index
+            code.cmp(rcx, kGheapNumChunks);
+            code.jae(slow_path, Near);           // p >= kHi
+            code.mov(rdx, qword[r8 + 488]);      // g_chunk_class
+            code.movzx(edx, code.byte[rdx + rcx]);
+            code.test(edx, edx);
+            code.jz(slow_path, Near);            // not a small chunk
+            code.dec(edx);                       // c = class
+            code.mov(r9, kGheapFreeMagic);
+            code.cmp(qword[rdi + 8], r9);
+            code.je(slow_path, Near);            // double-free -> native diagnostic
+            code.mov(rax, qword[r8 + 504]);      // g_limit
+            code.mov(esi, dword[r8 + 320 + rdx * 4]); // tc->count[c]
+            code.cmp(esi, dword[rax + rdx * 4]);
+            code.jae(slow_path, Near);           // cache full -> native flush
+            code.mov(rax, qword[r8 + 496]);      // g_class_size
+            code.mov(ecx, dword[rax + rdx * 4]); // sz = class_size[c]
+            code.cmp(ecx, kGheapFastFreeMaxZero);
+            code.ja(slow_path, Near);            // keep MADV_DONTNEED path for large classes
+            code.mov(r10, rdi);                  // preserve p
+            code.shr(ecx, 3);                    // qwords = sz / 8
+            code.xor_(eax, eax);
+            code.rep();
+            code.stosq();
+            code.mov(qword[r10 + 8], r9);        // b->magic = kFreeMagic
+            code.mov(rax, qword[r8 + rdx * 8]);  // old head
+            code.mov(qword[r10], rax);           // b->next = old head
+            code.mov(qword[r8 + rdx * 8], r10);  // tc->head[c] = b
+            code.inc(esi);
+            code.mov(dword[r8 + 320 + rdx * 4], esi);
+            emit_ret();
+        };
+
+        switch (match.hook_kind) {
+        case HK::Malloc:
+        case HK::ZoneMalloc:
+        case HK::ZoneMallocOpt: {
+            perf_name = (match.hook_kind == HK::Malloc) ? "a64_inline_gheap_malloc"
+                      : (match.hook_kind == HK::ZoneMalloc) ? "a64_inline_gheap_zone_malloc"
+                      : "a64_inline_gheap_zone_malloc_opt";
+            Xbyak::Label slow_path;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            if (match.hook_kind == HK::Malloc) {
+                LoadGuestX(rcx, 0);
+            } else if (match.hook_kind == HK::ZoneMalloc) {
+                LoadGuestX(rdi, 0);
+                code.mov(rbx, kTbi);
+                code.and_(rdi, rbx);
+                emit_check_zone(slow_path, false);
+                LoadGuestX(rcx, 1);
+            } else {
+                LoadGuestX(rax, 1);              // align
+                code.cmp(rax, 16);
+                code.ja(slow_path, Near);
+                LoadGuestX(rdi, 0);              // zone
+                code.mov(rbx, kTbi);
+                code.and_(rdi, rbx);
+                emit_check_zone(slow_path, true);
+                LoadGuestX(rcx, 2);              // size
+            }
+            emit_gheap_pop(slow_path);
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::Calloc:
+        case HK::ZoneCalloc: {
+            perf_name = (match.hook_kind == HK::Calloc) ? "a64_inline_gheap_calloc" : "a64_inline_gheap_zone_calloc";
+            Xbyak::Label slow_path;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            if (match.hook_kind == HK::ZoneCalloc) {
+                LoadGuestX(rdi, 0);
+                code.mov(rbx, kTbi);
+                code.and_(rdi, rbx);
+                emit_check_zone(slow_path, false);
+                LoadGuestX(rax, 1);              // n
+                LoadGuestX(rcx, 2);              // s
+            } else {
+                LoadGuestX(rax, 0);              // n
+                LoadGuestX(rcx, 1);              // s
+            }
+            code.mul(rcx);                       // rdx:rax = n * s
+            code.jo(slow_path, Near);
+            code.mov(rcx, rax);
+            emit_gheap_pop(slow_path);
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::Free:
+        case HK::ZoneFree: {
+            perf_name = (match.hook_kind == HK::Free) ? "a64_inline_gheap_free" : "a64_inline_gheap_zone_free";
+            Xbyak::Label fast_ret, slow_path;
+            if (match.hook_kind == HK::Free) {
+                LoadGuestX(rdi, 0);
+                code.mov(rbx, kTbi);
+                code.and_(rdi, rbx);
+                code.test(rdi, rdi);
+                code.jz(fast_ret, Near);
+                emit_load_tsd(r8);
+                code.test(r8, r8);
+                code.jz(slow_path, Near);
+                code.mov(r8, qword[r8 + kHeapTsdOff]);
+                code.test(r8, r8);
+                code.jz(slow_path, Near);
+            } else {
+                emit_load_tsd(r8);
+                code.test(r8, r8);
+                code.jz(slow_path, Near);
+                code.mov(r8, qword[r8 + kHeapTsdOff]);
+                code.test(r8, r8);
+                code.jz(slow_path, Near);
+                LoadGuestX(rdi, 0);              // zone
+                code.mov(rbx, kTbi);
+                code.and_(rdi, rbx);
+                emit_check_zone(slow_path, false);
+                LoadGuestX(rdi, 1);              // p
+                code.and_(rdi, rbx);
+                code.test(rdi, rdi);
+                code.jz(fast_ret, Near);
+            }
+            emit_gheap_free(slow_path);
+            code.L(fast_ret);
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::Realloc:
+        case HK::ZoneRealloc: {
+            perf_name = (match.hook_kind == HK::Realloc) ? "a64_inline_gheap_realloc" : "a64_inline_gheap_zone_realloc";
+            Xbyak::Label slow_path;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(rbx, kTbi);
+            if (match.hook_kind == HK::ZoneRealloc) {
+                LoadGuestX(rdi, 0);              // zone
+                code.and_(rdi, rbx);
+                emit_check_zone(slow_path, false);
+                LoadGuestX(rdi, 1);              // p
+                code.and_(rdi, rbx);
+                LoadGuestX(rcx, 2);              // size
+            } else {
+                LoadGuestX(rdi, 0);              // p
+                code.and_(rdi, rbx);
+                LoadGuestX(rcx, 1);              // size
+            }
+            code.mov(rax, kGheapLo);
+            code.mov(rsi, rdi);
+            code.sub(rsi, rax);
+            code.jb(slow_path, Near);
+            code.shr(rsi, 20);
+            code.cmp(rsi, kGheapNumChunks);
+            code.jae(slow_path, Near);
+            code.mov(rdx, qword[r8 + 488]);      // g_chunk_class
+            code.movzx(edx, code.byte[rdx + rsi]);
+            code.test(edx, edx);
+            code.jz(slow_path, Near);
+            code.dec(edx);
+            code.mov(rax, qword[r8 + 496]);      // g_class_size
+            code.mov(eax, dword[rax + rdx * 4]); // old = class_size[c] (zero-extended)
+            code.cmp(rax, rcx);
+            code.jb(slow_path, Near);            // old < size
+            code.lea(rdx, ptr[rcx + 4096]);      // size + 4096
+            code.shr(rax, 1);                    // old / 2
+            code.cmp(rdx, rax);
+            code.jbe(slow_path, Near);           // size + 4096 <= old / 2 -> shrink natively
+            if (match.hook_kind == HK::ZoneRealloc) {
+                LoadGuestX(rax, 1);              // preserve original pointer (including TBI)
+                StoreGuestX(0, rax);
+            }
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::DefaultZone: {
+            perf_name = "a64_inline_gheap_default_zone";
+            Xbyak::Label slow_path;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(rax, qword[r8 + 512]);
+            code.mov(rax, qword[rax]);
+            StoreGuestX(0, rax);
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::GoodSize: {
+            perf_name = "a64_inline_gheap_good_size";
+            Xbyak::Label slow_path;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            LoadGuestX(rcx, 0);
+            code.cmp(rcx, kGheapMaxSmall);
+            code.ja(slow_path, Near);
+            code.lea(rax, ptr[rcx + 15]);
+            code.shr(rax, 4);
+            code.mov(rdx, qword[r8 + 480]);
+            code.movzx(edx, code.byte[rdx + rax]);
+            code.mov(rax, qword[r8 + 496]);
+            code.mov(eax, dword[rax + rdx * 4]);
+            StoreGuestX(0, rax);
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::MallocSize:
+        case HK::ZoneFromPtr: {
+            perf_name = (match.hook_kind == HK::MallocSize) ? "a64_inline_gheap_malloc_size" : "a64_inline_gheap_zone_from_ptr";
+            Xbyak::Label slow_path;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            LoadGuestX(rdi, 0);
+            code.mov(rbx, kTbi);
+            code.and_(rdi, rbx);
+            code.mov(rax, kGheapLo);
+            code.mov(rcx, rdi);
+            code.sub(rcx, rax);
+            code.jb(slow_path, Near);
+            code.shr(rcx, 20);
+            code.cmp(rcx, kGheapNumChunks);
+            code.jae(slow_path, Near);
+            code.mov(rdx, qword[r8 + 488]);
+            code.movzx(edx, code.byte[rdx + rcx]);
+            code.test(edx, edx);
+            code.jz(slow_path, Near);
+            if (match.hook_kind == HK::MallocSize) {
+                code.dec(edx);
+                code.mov(rax, qword[r8 + 496]);
+                code.mov(eax, dword[rax + rdx * 4]);
+            } else {
+                code.mov(rax, qword[r8 + 512]);
+                code.mov(rax, qword[rax]);
+            }
+            StoreGuestX(0, rax);
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::UnfairLock:
+        case HK::UnfairTrylock:
+        case HK::UnfairUnlock:
+        case HK::UnfairAssertOwner:
+        case HK::RecLock:
+        case HK::RecTrylock:
+        case HK::RecUnlock:
+        case HK::RecTryUnlock4Objc: {
+            Xbyak::Label slow_path;
+            LoadGuestX(rdi, 0);
+            code.mov(rbx, kTbi);
+            code.and_(rdi, rbx);
+            code.test(rdi, rdi);
+            code.jz(slow_path, Near);
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(ecx, dword[r8 + kMachSelfTsdOff]); // self = TSD[3] (bit 0 == 1)
+            code.test(ecx, ecx);
+            code.jz(slow_path, Near);
+
+            if (match.hook_kind == HK::UnfairLock) {
+                perf_name = "a64_inline_os_unfair_lock";
+                code.xor_(eax, eax);
+                code.lock();
+                code.cmpxchg(dword[rdi], ecx);
+                code.jne(slow_path, Near);
+                emit_ret();
+            } else if (match.hook_kind == HK::UnfairTrylock) {
+                perf_name = "a64_inline_os_unfair_trylock";
+                code.xor_(eax, eax);
+                code.lock();
+                code.cmpxchg(dword[rdi], ecx);
+                code.sete(al);
+                code.movzx(eax, al);
+                StoreGuestX(0, rax);
+                emit_ret();
+            } else if (match.hook_kind == HK::UnfairUnlock) {
+                perf_name = "a64_inline_os_unfair_unlock";
+                code.mov(eax, ecx);              // expected = self (owned && no waiters)
+                code.xor_(edx, edx);
+                code.lock();
+                code.cmpxchg(dword[rdi], edx);
+                code.jne(slow_path, Near);       // waiters or unowned -> untouched slow_path
+                emit_ret();
+            } else if (match.hook_kind == HK::UnfairAssertOwner) {
+                perf_name = "a64_inline_os_unfair_assert_owner";
+                code.mov(eax, dword[rdi]);
+                code.or_(eax, 1);
+                code.cmp(eax, ecx);
+                code.jne(slow_path, Near);
+                emit_ret();
+            } else if (match.hook_kind == HK::RecLock) {
+                perf_name = "a64_inline_os_unfair_rec_lock";
+                Xbyak::Label fast_ret;
+                code.xor_(eax, eax);
+                code.lock();
+                code.cmpxchg(dword[rdi], ecx);
+                code.je(fast_ret, Near);
+                code.or_(eax, 1);
+                code.cmp(eax, ecx);
+                code.jne(slow_path, Near);
+                code.inc(dword[rdi + 4]);
+                code.L(fast_ret);
+                emit_ret();
+            } else if (match.hook_kind == HK::RecTrylock) {
+                perf_name = "a64_inline_os_unfair_rec_trylock";
+                Xbyak::Label ret_one, ret_zero;
+                code.xor_(eax, eax);
+                code.lock();
+                code.cmpxchg(dword[rdi], ecx);
+                code.je(ret_one, Near);
+                code.or_(eax, 1);
+                code.cmp(eax, ecx);
+                code.jne(ret_zero, Near);
+                code.inc(dword[rdi + 4]);
+                code.L(ret_one);
+                code.mov(eax, 1);
+                StoreGuestX(0, rax);
+                emit_ret();
+                code.L(ret_zero);
+                code.xor_(eax, eax);
+                StoreGuestX(0, rax);
+                emit_ret();
+            } else {
+                const bool is_try_objc = (match.hook_kind == HK::RecTryUnlock4Objc);
+                perf_name = is_try_objc ? "a64_inline_os_unfair_rec_tryunlock4objc" : "a64_inline_os_unfair_rec_unlock";
+                Xbyak::Label release_outer, done_ret;
+                code.mov(edx, dword[rdi + 4]);   // ourl_count
+                code.test(edx, edx);
+                code.jz(release_outer, Near);
+                code.mov(eax, dword[rdi]);
+                code.or_(eax, 1);
+                code.cmp(eax, ecx);
+                code.jne(slow_path, Near);
+                code.dec(edx);
+                code.mov(dword[rdi + 4], edx);
+                code.jmp(done_ret, Near);
+                code.L(release_outer);
+                code.mov(eax, ecx);
+                code.xor_(edx, edx);
+                code.lock();
+                code.cmpxchg(dword[rdi], edx);
+                code.jne(slow_path, Near);
+                code.L(done_ret);
+                if (is_try_objc) {
+                    code.mov(eax, 1);
+                    StoreGuestX(0, rax);
+                }
+                emit_ret();
+            }
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::None:
+            emit_fallback(match.slow_pc);
+            break;
+        }
     }
 
     code.int3();

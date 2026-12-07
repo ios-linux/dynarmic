@@ -366,6 +366,39 @@ struct UserConfig {
     std::uint64_t inline_pthread_mutex_unlock = 0;
     std::uint64_t inline_pthread_mutex_trylock = 0;
 
+    /// x86Sim PR #81: unified dynamic table of inline x86-64 hooks (gheap malloc/free + os_unfair_lock/recursive).
+    enum class InlineHookKind : std::uint8_t {
+        None = 0,
+        Malloc = 1,
+        Calloc = 2,
+        Free = 3,
+        Realloc = 4,
+        ZoneMalloc = 5,
+        ZoneCalloc = 6,
+        ZoneFree = 7,
+        ZoneRealloc = 8,
+        ZoneMallocOpt = 9,
+        DefaultZone = 10,
+        ZoneFromPtr = 11,
+        GoodSize = 12,
+        MallocSize = 13,
+        UnfairLock = 14,
+        UnfairTrylock = 15,
+        UnfairUnlock = 16,
+        UnfairAssertOwner = 17,
+        RecLock = 18,
+        RecTrylock = 19,
+        RecUnlock = 20,
+        RecTryUnlock4Objc = 21,
+    };
+    struct InlineHookEntry {
+        std::uint64_t entry_pc = 0;
+        std::uint64_t slow_pc = 0;
+        InlineHookKind kind = InlineHookKind::None;
+    };
+    const InlineHookEntry* inline_hooks = nullptr;
+    const std::size_t* inline_hook_count = nullptr;
+
     /// Internal use only
     bool very_verbose_debugging_output = false;
 };
