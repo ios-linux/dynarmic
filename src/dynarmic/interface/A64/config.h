@@ -341,6 +341,17 @@ struct UserConfig {
     std::uint64_t* inline_objc_hit_counter = nullptr;
     std::uint64_t* inline_objc_miss_counter = nullptr;
 
+    /// x86Sim PR #73: hand-written inline x86 ObjC ARC & TLV entry blocks (iOS 27.2 libobjc/libdyld).
+    /// 0 = disabled. Fallbacks jump to entry + 8 (retain/release) or entry + 4 (*ReturnValue / tlv).
+    std::array<std::uint64_t, 29> inline_objc_retain_x{};
+    std::array<std::uint64_t, 29> inline_objc_release_x{};
+    std::uint64_t inline_objc_retain = 0;
+    std::uint64_t inline_objc_release = 0;
+    std::uint64_t inline_objc_autorelease_rv = 0;
+    std::uint64_t inline_objc_claim_rv = 0;
+    std::uint64_t inline_objc_retain_autorelease_rv = 0;
+    std::uint64_t inline_tlv_get_addr = 0;
+
     /// Internal use only
     bool very_verbose_debugging_output = false;
 };

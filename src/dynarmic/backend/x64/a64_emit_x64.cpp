@@ -598,6 +598,366 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     return bd;
 }
 
+A64EmitX64::InlineArcMatch A64EmitX64::MatchInlineArc(u64 pc) const {
+    if (pc == 0) return {};
+    if (pc == conf.inline_objc_claim_rv) return {InlineArcKind::ClaimRV, 0};
+    if (pc == conf.inline_objc_autorelease_rv) return {InlineArcKind::AutoreleaseRV, 0};
+    if (pc == conf.inline_objc_retain_autorelease_rv) return {InlineArcKind::RetainAutoreleaseRV, 0};
+    if (pc == conf.inline_objc_retain) return {InlineArcKind::RetainX, 0};
+    if (pc == conf.inline_objc_release) return {InlineArcKind::ReleaseX, 0};
+    if (pc == conf.inline_tlv_get_addr) return {InlineArcKind::TlvGetAddr, 0};
+    for (int i = 0; i < 29; i++) {
+        if (conf.inline_objc_retain_x[i] == pc) return {InlineArcKind::RetainX, i};
+        if (conf.inline_objc_release_x[i] == pc) return {InlineArcKind::ReleaseX, i};
+    }
+    return {};
+}
+
+// x86Sim PR #73: hand-written x86-64 fast paths for iOS 27.2 libobjc.A.dylib ARC entry blocks
+// (and optional _tlv_get_addr). Verified against exact iOS 27.2 machine words before arming in objc.cpp.
+// Any slow-path bit (raw isa, custom RR, overflow, sidetable underflow, dealloc, non-empty TLS,
+// uninitialized class) falls back untouched to guest code at entry+8 (retain/release) or entry+4 (*RV/tlv).
+A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor location, InlineArcMatch match) {
+    ASSERT(match.kind != InlineArcKind::None);
+
+    code.EnableWriting();
+    SCOPE_EXIT {
+        code.DisableWriting();
+    };
+
+    code.align();
+    const u8* const entrypoint = code.getCurr();
+    const A64::LocationDescriptor descriptor{location};
+    const u64 entry_pc = descriptor.PC();
+
+    constexpr u64 kIsaMask = 0x00007ffffffffff8ull;
+    constexpr u64 kTbi = 0x00ffffffffffffffull;
+    constexpr u64 kRcOne = 0x0100000000000000ull;
+    constexpr u64 kTlsObjMask = 0x7ffffffffffffffcull;
+    constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
+
+    auto emit_ret = [&]() {
+        LoadGuestX(rax, 30);
+        code.mov(qword[r15 + JSO(pc)], rax);
+        code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
+        block_sets_fpcr = false;
+        EmitTerminalImpl(IR::Term::PopRSBHint{}, location, false);
+        block_sets_fpcr = true;
+    };
+
+    auto emit_fallback = [&](u64 target_pc) {
+        code.mov(rax, target_pc);
+        code.mov(qword[r15 + JSO(pc)], rax);
+        code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
+        if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+            code.jmp(terminal_handler_fast_dispatch_hint);
+        } else {
+            code.ReturnFromRunCode();
+        }
+    };
+
+    auto emit_load_tsd = [&](const Xbyak::Reg64& dst) {
+        if (conf.shared_translations) {
+            code.mov(dst, qword[r15 + JSO(tpidrro_el0_ptr)]);
+            code.mov(dst, qword[dst]);
+        } else if (conf.tpidrro_el0) {
+            code.mov(dst, u64(conf.tpidrro_el0));
+            code.mov(dst, qword[dst]);
+        } else {
+            code.xor_(dst.cvt32(), dst.cvt32());
+        }
+    };
+
+    // Replay `stp x22, x21, [sp, #-0x30]!` (+0x00 of *ReturnValue) before jumping to entry_pc + 4.
+    auto emit_rv_prologue_fallback = [&]() {
+        LoadGuestX(rax, 31);
+        code.sub(rax, 0x30);
+        StoreGuestX(31, rax);
+        LoadGuestX(rcx, 22);
+        code.mov(qword[rax], rcx);
+        LoadGuestX(rcx, 21);
+        code.mov(qword[rax + 8], rcx);
+        emit_fallback(entry_pc + 4);
+    };
+
+    const char* perf_name = "a64_inline_objc_arc";
+
+    if (match.kind == InlineArcKind::RetainX) {
+        perf_name = "a64_inline_objc_retain";
+        Xbyak::Label retry, fast_ret, slow_path;
+        LoadGuestX(rdi, match.reg);
+        code.test(rdi, rdi);
+        code.jle(fast_ret, Near);
+        code.mov(rsi, rdi);
+        code.mov(rbx, kTbi);
+        code.and_(rsi, rbx);
+        code.mov(rax, qword[rsi]);  // old_isa
+        code.L(retry);
+        code.test(al, 1);
+        code.jz(slow_path, Near);  // !nonpointer
+        code.mov(rcx, rax);
+        code.mov(rbx, kIsaMask);
+        code.and_(rcx, rbx);
+        code.test(rcx, rcx);
+        code.jz(slow_path, Near);
+        code.mov(rdx, qword[rcx + 0x20]);  // cls->bits
+        code.test(dl, 4);
+        code.jz(slow_path, Near);  // !FAST_HAS_DEFAULT_RR
+        code.mov(rcx, rax);
+        code.shr(rcx, 55);
+        code.test(rcx, rcx);
+        code.jz(fast_ret, Near);  // (isa >> 55) == 0 -> immortal/constant object
+        code.mov(rdx, kRcOne);
+        code.add(rdx, rax);
+        code.jc(slow_path, Near);  // extra_rc overflow
+        code.lock();
+        code.cmpxchg(qword[rsi], rdx);
+        code.jne(retry);
+        code.L(fast_ret);
+        StoreGuestX(0, rdi);
+        emit_ret();
+        code.L(slow_path);
+        StoreGuestX(0, rdi);
+        emit_fallback(entry_pc + 8);
+    } else if (match.kind == InlineArcKind::ReleaseX) {
+        perf_name = "a64_inline_objc_release";
+        Xbyak::Label retry, fast_ret, slow_path;
+        LoadGuestX(rdi, match.reg);
+        code.test(rdi, rdi);
+        code.jle(fast_ret, Near);
+        code.mov(rsi, rdi);
+        code.mov(rbx, kTbi);
+        code.and_(rsi, rbx);
+        code.mov(rax, qword[rsi]);  // old_isa
+        code.L(retry);
+        code.test(al, 1);
+        code.jz(slow_path, Near);  // !nonpointer
+        code.mov(rcx, rax);
+        code.mov(rbx, kIsaMask);
+        code.and_(rcx, rbx);
+        code.test(rcx, rcx);
+        code.jz(slow_path, Near);
+        code.mov(rdx, qword[rcx + 0x20]);  // cls->bits
+        code.test(dl, 4);
+        code.jz(slow_path, Near);  // !FAST_HAS_DEFAULT_RR
+        code.mov(rcx, rax);
+        code.shr(rcx, 55);
+        code.test(rcx, rcx);
+        code.jz(fast_ret, Near);  // (isa >> 55) == 0 -> immortal/constant object
+        code.cmp(rcx, 2);
+        code.jbe(slow_path, Near);  // 1 = sidetable underflow, 2 = dealloc -> fallback untouched
+        code.mov(rdx, rax);
+        code.mov(rbx, kRcOne);
+        code.sub(rdx, rbx);
+        code.lock();
+        code.cmpxchg(qword[rsi], rdx);
+        code.jne(retry);
+        code.L(fast_ret);
+        StoreGuestX(0, rdi);
+        emit_ret();
+        code.L(slow_path);
+        StoreGuestX(0, rdi);
+        emit_fallback(entry_pc + 8);
+    } else if (match.kind == InlineArcKind::ClaimRV) {
+        perf_name = "a64_inline_objc_claimRV";
+        Xbyak::Label have_pending, do_retain, retain_retry, fast_ret, retain_slow, slow_path;
+        emit_load_tsd(r8);
+        code.test(r8, r8);
+        code.jz(slow_path, Near);
+        code.mov(r9, qword[r8 + 0x160]);   // TSD[0x2c]
+        code.mov(r10, qword[r8 + 0x168]);  // TSD[0x2d]
+        code.cmp(r9, -1);
+        code.je(do_retain, Near);
+        code.cmp(r9, 3);
+        code.ja(have_pending, Near);
+        code.test(r10, r10);
+        code.jz(do_retain, Near);
+
+        code.L(have_pending);
+        LoadGuestX(rax, 30);
+        code.sub(rax, r10);
+        code.cmp(rax, 4);
+        code.jne(slow_path, Near);  // stale TLS -> fallback untouched to moveTLSAutoreleaseToPool
+        code.test(r9.cvt8(), 1);
+        code.jz(slow_path, Near);
+        code.xor_(ecx, ecx);
+        code.mov(qword[r8 + 0x160], rcx);
+        code.mov(qword[r8 + 0x168], rcx);
+        emit_ret();
+
+        // Clean unclaimed return: inline objc_retain_x0 directly.
+        code.L(do_retain);
+        LoadGuestX(rdi, 0);
+        code.test(rdi, rdi);
+        code.jle(fast_ret, Near);
+        code.mov(rsi, rdi);
+        code.mov(rbx, kTbi);
+        code.and_(rsi, rbx);
+        code.mov(rax, qword[rsi]);
+        code.L(retain_retry);
+        code.test(al, 1);
+        code.jz(retain_slow, Near);
+        code.mov(rcx, rax);
+        code.mov(rbx, kIsaMask);
+        code.and_(rcx, rbx);
+        code.test(rcx, rcx);
+        code.jz(retain_slow, Near);
+        code.mov(rdx, qword[rcx + 0x20]);
+        code.test(dl, 4);
+        code.jz(retain_slow, Near);
+        code.mov(rcx, rax);
+        code.shr(rcx, 55);
+        code.test(rcx, rcx);
+        code.jz(fast_ret, Near);
+        code.mov(rdx, kRcOne);
+        code.add(rdx, rax);
+        code.jc(retain_slow, Near);
+        code.lock();
+        code.cmpxchg(qword[rsi], rdx);
+        code.jne(retain_retry);
+        code.L(fast_ret);
+        emit_ret();
+
+        code.L(retain_slow);
+        if (conf.inline_objc_retain_x[0] != 0) {
+            // x0 already holds rdi, caller x30 untouched: tail-jump directly to _objc_retain_x0 + 8.
+            emit_fallback(conf.inline_objc_retain_x[0] + 8);
+        } else {
+            code.jmp(slow_path, Near);
+        }
+
+        code.L(slow_path);
+        emit_rv_prologue_fallback();
+    } else if (match.kind == InlineArcKind::AutoreleaseRV || match.kind == InlineArcKind::RetainAutoreleaseRV) {
+        const bool do_retain = (match.kind == InlineArcKind::RetainAutoreleaseRV);
+        perf_name = do_retain ? "a64_inline_objc_retainAutoreleaseRV" : "a64_inline_objc_autoreleaseRV";
+        Xbyak::Label check_init, rarv_retry, rarv_retained, fast_ret, slow_path;
+        emit_load_tsd(r8);
+        code.test(r8, r8);
+        code.jz(slow_path, Near);
+        code.mov(r9, qword[r8 + 0x160]);
+        code.or_(r9, qword[r8 + 0x168]);
+        code.jnz(slow_path, Near);  // non-empty TLS -> run moveTLSAutoreleaseToPool in guest
+
+        LoadGuestX(rdi, 0);
+        code.test(rdi, rdi);
+        code.jle(fast_ret, Near);  // nil/tagged with empty TLS -> return x0 unchanged
+
+        code.mov(rsi, rdi);
+        code.mov(rbx, kTbi);
+        code.and_(rsi, rbx);
+        code.mov(rax, qword[rsi]);  // raw_isa
+        code.mov(rbx, kIsaMask);
+        code.mov(rcx, rax);
+        code.and_(rcx, rbx);  // cls
+        code.test(rcx, rcx);
+        code.jz(slow_path, Near);
+        code.mov(rdx, qword[rcx + 0x20]);  // cls->bits
+        code.test(dl, 4);
+        code.jz(slow_path, Near);  // !FAST_HAS_DEFAULT_RR
+
+        // Check RW_INITIALIZED (bit 29 on rw->flags or meta->rw->flags if !(flags & RO_META)).
+        code.mov(r9, rdx);
+        code.and_(r9, rbx);
+        code.test(r9, r9);
+        code.jz(slow_path, Near);
+        code.mov(r10.cvt32(), dword[r9]);
+        code.test(r10.cvt8(), 1);
+        code.jnz(check_init, Near);
+        code.mov(r9, qword[rcx]);  // cls->ISA()
+        code.and_(r9, rbx);
+        code.test(r9, r9);
+        code.jz(slow_path, Near);
+        code.mov(r9, qword[r9 + 0x20]);  // meta->bits
+        code.and_(r9, rbx);
+        code.test(r9, r9);
+        code.jz(slow_path, Near);
+        code.mov(r10.cvt32(), dword[r9]);
+        code.L(check_init);
+        code.test(r10.cvt32(), 0x20000000u);
+        code.jz(slow_path, Near);  // !RW_INITIALIZED
+
+        if (do_retain) {
+            // Perform inline retain BEFORE writing TLS so any fallback leaves TLS untouched.
+            code.L(rarv_retry);
+            code.test(al, 1);
+            code.jz(slow_path, Near);
+            code.mov(rcx, rax);
+            code.mov(rbx, kIsaMask);
+            code.and_(rcx, rbx);
+            code.test(rcx, rcx);
+            code.jz(slow_path, Near);
+            code.mov(rdx, qword[rcx + 0x20]);
+            code.test(dl, 4);
+            code.jz(slow_path, Near);
+            code.mov(rcx, rax);
+            code.shr(rcx, 55);
+            code.test(rcx, rcx);
+            code.jz(rarv_retained, Near);  // immortal object
+            code.mov(rdx, kRcOne);
+            code.add(rdx, rax);
+            code.jc(slow_path, Near);  // overflow -> fallback before writing TLS
+            code.lock();
+            code.cmpxchg(qword[rsi], rdx);
+            code.jne(rarv_retry);
+            code.L(rarv_retained);
+        }
+
+        // Publish 2-slot TLS handshake: TSD[0x2c] = (obj & kTlsObjMask) | 1, TSD[0x2d] = lr.
+        code.mov(rcx, rdi);
+        code.mov(rbx, kTlsObjMask);
+        code.and_(rcx, rbx);
+        code.or_(rcx, 1);
+        LoadGuestX(r10, 30);
+        code.mov(qword[r8 + 0x160], rcx);
+        code.mov(qword[r8 + 0x168], r10);
+
+        code.L(fast_ret);
+        emit_ret();
+
+        code.L(slow_path);
+        emit_rv_prologue_fallback();
+    } else if (match.kind == InlineArcKind::TlvGetAddr) {
+        perf_name = "a64_inline_tlv_get_addr";
+        Xbyak::Label slow_path;
+        emit_load_tsd(r8);
+        code.test(r8, r8);
+        code.jz(slow_path, Near);
+        LoadGuestX(rdi, 0);  // tlv_descriptor*
+        code.mov(rsi, rdi);
+        code.mov(rbx, kTbi);
+        code.and_(rsi, rbx);
+        code.mov(rcx, qword[rsi + 8]);   // key
+        code.mov(rax, qword[r8 + rcx * 8]);  // TSD[key]
+        code.test(rax, rax);
+        code.jz(slow_path, Near);  // lazy TLS alloc -> guest fallback
+        code.add(rax, qword[rsi + 16]);  // + offset
+        StoreGuestX(0, rax);
+        emit_ret();
+
+        code.L(slow_path);
+        // Replay `ldr x1, [x0, #8]` (+0x00) and jump to entry_pc + 4.
+        LoadGuestX(rdi, 0);
+        code.mov(rsi, rdi);
+        code.mov(rbx, kTbi);
+        code.and_(rsi, rbx);
+        code.mov(rcx, qword[rsi + 8]);
+        StoreGuestX(1, rcx);
+        emit_fallback(entry_pc + 4);
+    }
+
+    code.int3();
+
+    const size_t size = static_cast<size_t>(code.getCurr() - entrypoint);
+    // Cover only entry_pc..entry_pc+3 so fallback blocks at entry_pc+4 and entry_pc+8 do not collide.
+    const auto range = boost::icl::discrete_interval<u64>::closed(entry_pc, entry_pc + 3);
+    block_ranges.AddRange(range, descriptor);
+    PerfMapRegister(entrypoint, code.getCurr(), perf_name);
+    auto bd = RegisterBlock(descriptor, entrypoint, size);
+    block_descriptors.find(descriptor).value().persistable = 1;
+    return bd;
+}
+
 namespace {
 
 // A64JC04: reloc table + fastmem sites with callback rebound by fallback key (not absolute prelude addr).

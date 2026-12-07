@@ -74,6 +74,15 @@ public:
     /// x86Sim: emit a hand-written x86 objc_msgSend cache probe for conf.inline_objc_*.
     BlockDescriptor EmitInlineObjCMsgSend(IR::LocationDescriptor descriptor);
 
+    /// x86Sim PR #73: hand-written inline x86 ObjC ARC & TLV entry blocks.
+    enum class InlineArcKind : u8 { None, RetainX, ReleaseX, AutoreleaseRV, ClaimRV, RetainAutoreleaseRV, TlvGetAddr };
+    struct InlineArcMatch {
+        InlineArcKind kind = InlineArcKind::None;
+        int reg = 0;
+    };
+    InlineArcMatch MatchInlineArc(u64 pc) const;
+    BlockDescriptor EmitInlineObjCArc(IR::LocationDescriptor descriptor, InlineArcMatch match);
+
     /// x86Sim: persistent translation cache (dyld shared-cache blocks without host calls).
     size_t SavePersistentCache(const std::string& path, const u8 cache_uuid[16], u64 build_id,
                                u64 cache_lo, u64 cache_hi);

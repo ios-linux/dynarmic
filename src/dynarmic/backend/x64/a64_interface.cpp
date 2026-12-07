@@ -564,7 +564,9 @@ public:
     bool pretranslating = false;
     bool WantInterpret(IR::LocationDescriptor loc, bool translating) {
         const A64::LocationDescriptor l{loc};
-        if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend || emitter.InStaticImage(loc)) {
+        if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend ||
+            emitter.MatchInlineArc(l.PC()).kind != A64EmitX64::InlineArcKind::None ||
+            emitter.InStaticImage(loc)) {
             return false;  // (an AOT image block not registered yet: GetBlock's locked path registers it)
         }
         auto it = interp_counts.find(loc.Value());
@@ -798,6 +800,30 @@ private:
                         shared->stats.code_bytes += descriptor.size;
                     }
                     return descriptor.entrypoint;
+                }
+            }
+            // x86Sim PR #73: hand-written inline ObjC ARC & TLV entry blocks.
+            {
+                const A64::LocationDescriptor want{current_location};
+                if (!want.SingleStepping()) {
+                    if (const auto m = emitter.MatchInlineArc(want.PC()); m.kind != A64EmitX64::InlineArcKind::None) {
+                        if (conf.shared_translations) {
+                            lock.lock();
+                            if (auto block = emitter.GetBasicBlock(current_location))
+                                return block->entrypoint;
+                            if (shared->invalidate_gen != gen_at_miss) {
+                                lock.unlock();
+                                continue;
+                            }
+                        }
+                        const auto descriptor = emitter.EmitInlineObjCArc(current_location, m);
+                        if (conf.shared_translations) {
+                            shared->stats.blocks++;
+                            shared->stats.guest_instructions += 16;
+                            shared->stats.code_bytes += descriptor.size;
+                        }
+                        return descriptor.entrypoint;
+                    }
                 }
             }
             A64::TranslationOptions topts;
