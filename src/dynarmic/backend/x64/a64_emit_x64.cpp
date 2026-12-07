@@ -469,8 +469,6 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         StoreGuestX(0, rax);
         code.and_(rdx, rbx);
         code.mov(rdx, qword[rdx + 8]);  // super_cls = cur_cls->superclass
-        StoreGuestX(15, rdx);
-        StoreGuestX(16, rdx);
     } else {
         // rax = obj (x0), rcx = sel (x1)
         LoadGuestX(rax, 0);
@@ -478,7 +476,6 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
 
         code.test(rax, rax);
         code.jz(nil_path, Near);
-        code.test(rax, rax);
         code.js(tagged_path, Near);  // MSB set ⇒ tagged
 
         // cls = *obj & isa_mask (TBI on the object pointer). Masks >32-bit need a register.
@@ -488,8 +485,6 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         code.mov(rdx, qword[rdx]);  // raw isa
         code.mov(rbx, kIsaMask);
         code.and_(rdx, rbx);        // class
-        StoreGuestX(15, rdx);  // x15 = class
-        StoreGuestX(16, rdx);  // x16 = class
     }
 
     // cache = *(class+0x10); buckets = cache & mask48; mask = cache >> 48
@@ -562,7 +557,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         code.lock();
         code.inc(qword[rbx]);
     }
-    // x15/x16 already set; go to __objc_msgSend_uncached
+    // Sink x15/x16 stores out of the hit path: only __objc_msgSend_uncached reads them.
+    StoreGuestX(15, rdx);
+    StoreGuestX(16, rdx);
     code.mov(rax, conf.inline_objc_uncached);
     code.mov(qword[r15 + JSO(pc)], rax);
     code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
