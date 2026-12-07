@@ -583,7 +583,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     LoadGuestX(rax, 30);
     code.mov(qword[r15 + JSO(pc)], rax);
     code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
-    code.jmp(terminal_handler_pop_rsb_hint);
+    block_sets_fpcr = false;
+    EmitTerminalImpl(IR::Term::PopRSBHint{}, location, false);
+    block_sets_fpcr = true;
 
     code.int3();
 
@@ -606,6 +608,8 @@ A64EmitX64::InlineArcMatch A64EmitX64::MatchInlineArc(u64 pc) const {
     if (pc == conf.inline_objc_retain) return {InlineArcKind::RetainX, 0};
     if (pc == conf.inline_objc_release) return {InlineArcKind::ReleaseX, 0};
     if (pc == conf.inline_tlv_get_addr) return {InlineArcKind::TlvGetAddr, 0};
+    if (pc == conf.inline_platform_memmove || pc == conf.inline_platform_memcpy) return {InlineArcKind::PlatformMemmove, 0};
+    if (pc == conf.inline_platform_bzero) return {InlineArcKind::PlatformBzero, 0};
     for (int i = 0; i < 29; i++) {
         if (conf.inline_objc_retain_x[i] == pc) return {InlineArcKind::RetainX, i};
         if (conf.inline_objc_release_x[i] == pc) return {InlineArcKind::ReleaseX, i};
@@ -944,6 +948,98 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         code.mov(rcx, qword[rsi + 8]);
         StoreGuestX(1, rcx);
         emit_fallback(entry_pc + 4);
+    } else if (match.kind == InlineArcKind::PlatformMemmove) {
+        perf_name = "a64_inline_platform_memmove";
+        Xbyak::Label done, fwd1, fwd_rep, backward, bw8, bw1;
+        LoadGuestX(rcx, 2);
+        code.test(rcx, rcx);
+        code.jz(done, Near);
+        LoadGuestX(rdi, 0);
+        LoadGuestX(rsi, 1);
+        code.mov(rbx, kTbi);
+        code.and_(rdi, rbx);
+        code.and_(rsi, rbx);
+        code.cmp(rdi, rsi);
+        code.je(done, Near);
+        // Overlap check: if unsigned (dst - src) < n, copy backwards (DF stays 0!).
+        code.mov(rax, rdi);
+        code.sub(rax, rsi);
+        code.cmp(rax, rcx);
+        code.jb(backward, Near);
+        // Forward path: 8..16 B branchless overlap-safe pair, >16 B ERMS/FSRM rep movsb, 1..7 B byte loop.
+        code.cmp(rcx, 8);
+        code.jb(fwd1, Near);
+        code.cmp(rcx, 16);
+        code.ja(fwd_rep, Near);
+        code.mov(rax, qword[rsi]);
+        code.mov(rdx, qword[rsi + rcx - 8]);
+        code.mov(qword[rdi], rax);
+        code.mov(qword[rdi + rcx - 8], rdx);
+        code.jmp(done, Near);
+        code.L(fwd_rep);
+        code.rep();
+        code.movsb();
+        code.jmp(done, Near);
+        code.L(fwd1);
+        code.mov(al, code.byte[rsi]);
+        code.mov(code.byte[rdi], al);
+        code.inc(rsi);
+        code.inc(rdi);
+        code.dec(rcx);
+        code.jnz(fwd1);
+        code.jmp(done, Near);
+        // Backward overlap path: strictly DF=0 (safe for signal handlers, avoids slow std;rep movsb).
+        code.L(backward);
+        code.add(rdi, rcx);
+        code.add(rsi, rcx);
+        code.L(bw8);
+        code.cmp(rcx, 8);
+        code.jb(bw1, Near);
+        code.sub(rsi, 8);
+        code.sub(rdi, 8);
+        code.mov(rax, qword[rsi]);
+        code.mov(qword[rdi], rax);
+        code.sub(rcx, 8);
+        code.jmp(bw8);
+        code.L(bw1);
+        code.test(rcx, rcx);
+        code.jz(done, Near);
+        code.sub(rsi, 1);
+        code.sub(rdi, 1);
+        code.mov(al, code.byte[rsi]);
+        code.mov(code.byte[rdi], al);
+        code.sub(rcx, 1);
+        code.jnz(bw1);
+        code.L(done);
+        emit_ret();
+    } else if (match.kind == InlineArcKind::PlatformBzero) {
+        perf_name = "a64_inline_platform_bzero";
+        Xbyak::Label done, bz1, bz_rep;
+        LoadGuestX(rcx, 1);
+        code.test(rcx, rcx);
+        code.jz(done, Near);
+        LoadGuestX(rdi, 0);
+        code.mov(rbx, kTbi);
+        code.and_(rdi, rbx);
+        code.xor_(eax, eax);
+        code.cmp(rcx, 8);
+        code.jb(bz1, Near);
+        code.cmp(rcx, 16);
+        code.ja(bz_rep, Near);
+        code.mov(qword[rdi], rax);
+        code.mov(qword[rdi + rcx - 8], rax);
+        code.jmp(done, Near);
+        code.L(bz_rep);
+        code.rep();
+        code.stosb();
+        code.jmp(done, Near);
+        code.L(bz1);
+        code.mov(code.byte[rdi], al);
+        code.inc(rdi);
+        code.dec(rcx);
+        code.jnz(bz1);
+        code.L(done);
+        emit_ret();
     }
 
     code.int3();

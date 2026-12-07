@@ -351,6 +351,10 @@ struct UserConfig {
     std::uint64_t inline_objc_claim_rv = 0;
     std::uint64_t inline_objc_retain_autorelease_rv = 0;
     std::uint64_t inline_tlv_get_addr = 0;
+    /// x86Sim PR #74: hand-written inline x86-64 libsystem_platform memmove/memcpy/bzero (fixed stub PCs).
+    std::uint64_t inline_platform_memmove = 0;
+    std::uint64_t inline_platform_memcpy = 0;
+    std::uint64_t inline_platform_bzero = 0;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;
