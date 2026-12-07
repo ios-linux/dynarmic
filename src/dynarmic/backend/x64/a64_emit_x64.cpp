@@ -1494,7 +1494,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         case HK::Realloc:
         case HK::ZoneRealloc: {
             perf_name = (match.hook_kind == HK::Realloc) ? "a64_inline_gheap_realloc" : "a64_inline_gheap_zone_realloc";
-            Xbyak::Label slow_path;
+            Xbyak::Label slow_path, grow_path;
             emit_load_tsd(r8);
             code.test(r8, r8);
             code.jz(slow_path, Near);
@@ -1529,7 +1529,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             code.mov(rax, qword[r8 + 496]);      // g_class_size
             code.mov(eax, dword[rax + rdx * 4]); // old = class_size[c] (zero-extended)
             code.cmp(rax, rcx);
-            code.jb(slow_path, Near);            // old < size
+            code.jb(grow_path, Near);            // old < size -> inline small-class grow path
             code.lea(rdx, ptr[rcx + 4096]);      // size + 4096
             code.shr(rax, 1);                    // old / 2
             code.cmp(rdx, rax);
@@ -1538,6 +1538,55 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
                 LoadGuestX(rax, 1);              // preserve original pointer (including TBI)
                 StoreGuestX(0, rax);
             }
+            emit_ret();
+            // Inv 148 Rank 2: inline small-class grow path (old < size <= kGheapMaxSmall, old <= kGheapFastFreeMaxZero).
+            // Fails closed to slow_path BEFORE mutating TSD if target freelist is empty or old freelist is full.
+            code.L(grow_path);
+            code.cmp(rcx, kGheapMaxSmall);
+            code.ja(slow_path, Near);
+            code.cmp(eax, kGheapFastFreeMaxZero);
+            code.ja(slow_path, Near);
+            code.mov(r9, kGheapFreeMagic);
+            code.cmp(qword[rdi + 8], r9);
+            code.je(slow_path, Near);            // double-free -> native diagnostic
+            code.mov(r10, qword[r8 + 504]);      // g_limit
+            code.mov(esi, dword[r8 + 320 + rdx * 4]); // tc->count[old_class]
+            code.cmp(esi, dword[r10 + rdx * 4]);
+            code.jae(slow_path, Near);           // old class cache full -> native flush
+            code.lea(r10, ptr[rcx + 15]);
+            code.shr(r10, 4);                    // q = (size + 15) >> 4
+            code.mov(r11, qword[r8 + 480]);      // g_class_of
+            code.movzx(r11d, code.byte[r11 + r10]); // nc = class_of[q]
+            code.mov(r10, qword[r8 + r11 * 8]);  // new_ptr = tc->head[nc]
+            code.test(r10, r10);
+            code.jz(slow_path, Near);            // target class cache empty -> native refill
+            code.mov(rbx, qword[r10]);           // new_ptr->next
+            code.mov(qword[r8 + r11 * 8], rbx);  // tc->head[nc] = new_ptr->next
+            code.dec(dword[r8 + 320 + r11 * 4]); // tc->count[nc]--
+            code.xor_(ebx, ebx);
+            code.mov(qword[r10], rbx);           // clear FreeBlock.next
+            code.mov(qword[r10 + 8], rbx);       // clear FreeBlock.magic
+            code.mov(r11, rdi);                  // r11 = old_ptr
+            code.mov(rbx, r10);                  // rbx = new_ptr
+            code.mov(r9d, eax);                  // r9d = old_size
+            code.mov(rsi, rdi);                  // src = old_ptr
+            code.mov(rdi, r10);                  // dst = new_ptr
+            code.mov(ecx, r9d);                  // count = old_size bytes
+            code.rep();
+            code.movsb();
+            code.mov(rdi, r11);                  // dst = old_ptr
+            code.mov(ecx, r9d);
+            code.shr(ecx, 3);                    // qwords = old_size / 8
+            code.xor_(eax, eax);
+            code.rep();
+            code.stosq();
+            code.mov(r9, kGheapFreeMagic);
+            code.mov(qword[r11 + 8], r9);        // old->magic = kFreeMagic
+            code.mov(rax, qword[r8 + rdx * 8]);  // old head
+            code.mov(qword[r11], rax);           // old->next = old head
+            code.mov(qword[r8 + rdx * 8], r11);  // tc->head[old_class] = old
+            code.inc(dword[r8 + 320 + rdx * 4]); // tc->count[old_class]++
+            StoreGuestX(0, rbx);                 // return new_ptr
             emit_ret();
             code.L(slow_path);
             emit_fallback(match.slow_pc);
