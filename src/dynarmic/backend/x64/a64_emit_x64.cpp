@@ -866,7 +866,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
     } else if (match.kind == InlineArcKind::AutoreleaseRV || match.kind == InlineArcKind::RetainAutoreleaseRV) {
         const bool do_retain = (match.kind == InlineArcKind::RetainAutoreleaseRV);
         perf_name = do_retain ? "a64_inline_objc_retainAutoreleaseRV" : "a64_inline_objc_autoreleaseRV";
-        Xbyak::Label check_init, rarv_retry, rarv_retained, fast_ret, slow_path;
+        Xbyak::Label check_init, publish_tls, rarv_cas, rarv_retained, fast_ret, slow_path;
         emit_load_tsd(r8);
         code.test(r8, r8);
         code.jz(slow_path, Near);
@@ -888,8 +888,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         code.test(rcx, rcx);
         code.jz(slow_path, Near);
         code.mov(rdx, qword[rcx + 0x20]);  // cls->bits
-        code.test(dl, 4);
-        code.jz(slow_path, Near);  // !FAST_HAS_DEFAULT_RR
+        if (do_retain) {
+            code.test(dl, 4);
+            code.jz(slow_path, Near);  // !FAST_HAS_DEFAULT_RR
+        }
 
         // Check RW_INITIALIZED (bit 29 on rw->flags or meta->rw->flags if !(flags & RO_META)).
         code.mov(r9, rdx);
@@ -914,16 +916,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
 
         if (do_retain) {
             // Perform inline retain BEFORE writing TLS so any fallback leaves TLS untouched.
-            code.L(rarv_retry);
+            // Fast path: raw_isa (rax), cls (non-null), and FAST_HAS_DEFAULT_RR (dl & 4) are already verified.
+            code.L(rarv_cas);
             code.test(al, 1);
-            code.jz(slow_path, Near);
-            code.mov(rcx, rax);
-            code.mov(rbx, kIsaMask);
-            code.and_(rcx, rbx);
-            code.test(rcx, rcx);
-            code.jz(slow_path, Near);
-            code.mov(rdx, qword[rcx + 0x20]);
-            code.test(dl, 4);
             code.jz(slow_path, Near);
             code.mov(rcx, rax);
             code.shr(rcx, 55);
@@ -934,8 +929,33 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             code.jc(slow_path, Near);  // overflow -> fallback before writing TLS
             code.lock();
             code.cmpxchg(qword[rsi], rdx);
-            code.jne(rarv_retry);
+            code.je(rarv_retained, Near);
+            // Contended retry: rax now holds updated raw_isa; re-verify cls & FAST_HAS_DEFAULT_RR.
+            code.mov(rcx, rax);
+            code.mov(rbx, kIsaMask);
+            code.and_(rcx, rbx);
+            code.test(rcx, rcx);
+            code.jz(slow_path, Near);
+            code.mov(rdx, qword[rcx + 0x20]);
+            code.test(dl, 4);
+            code.jz(slow_path, Near);
+            code.jmp(rarv_cas, Near);
             code.L(rarv_retained);
+        } else {
+            // PR #83 (Inv 143): FAST_HAS_DEFAULT_RR skips the 0xaa1d03fd check (iOS 27.2 +0x84 tbnz #2).
+            // Only !FAST_HAS_DEFAULT_RR classes require `mov x29, x29` (0xaa1d03fd) at caller LR.
+            code.test(dl, 4);
+            code.jnz(publish_tls, Near);
+            LoadGuestX(r9, 30);
+            code.mov(rbx, kTbi);
+            code.and_(r9, rbx);
+            code.cmp(r9, 0x10000);
+            code.jb(slow_path, Near);
+            code.test(r9.cvt8(), 3);
+            code.jnz(slow_path, Near);
+            code.cmp(dword[r9], 0xaa1d03fdu);
+            code.jne(slow_path, Near);
+            code.L(publish_tls);
         }
 
         // Publish 2-slot TLS handshake: TSD[0x2c] = (obj & kTlsObjMask) | 1, TSD[0x2d] = lr.
@@ -1718,6 +1738,145 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             }
             code.L(slow_path);
             emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::ObjcAutorelease: {
+            perf_name = "a64_inline_objc_autorelease";
+            Xbyak::Label check_init, fast_ret, slow_path;
+            // 1. Nil / tagged pointer: return x0 untouched BEFORE touching TLS.
+            LoadGuestX(rdi, 0);
+            code.test(rdi, rdi);
+            code.jle(fast_ret, Near);
+
+            // 2. Load raw_isa, cls, cls->bits; require FAST_HAS_DEFAULT_RR & nonpointer isa.
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rax, qword[rsi]);          // raw_isa
+            code.mov(rbx, kIsaMask);
+            code.mov(rcx, rax);
+            code.and_(rcx, rbx);                // cls
+            code.test(rcx, rcx);
+            code.jz(slow_path, Near);
+            code.mov(rdx, qword[rcx + 0x20]);   // cls->bits
+            code.test(dl, 4);
+            code.jz(slow_path, Near);           // !FAST_HAS_DEFAULT_RR
+            code.test(al, 1);
+            code.jz(slow_path, Near);           // raw isa -> guest checks hasCustomDeallocInitiation
+
+            // 3. Immortal / constant object: (raw_isa >> 55) == 0 -> return x0 BEFORE touching TLS.
+            code.mov(r9, rax);
+            code.shr(r9, 55);
+            code.test(r9, r9);
+            code.jz(fast_ret, Near);
+
+            // 4. Require empty TLS (excludes both pending TLS item and blockedInfo == -1).
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r9, qword[r8 + 0x160]);
+            code.or_(r9, qword[r8 + 0x168]);
+            code.jnz(slow_path, Near);
+
+            // 5. Check RW_INITIALIZED (bit 29 on rw->flags or meta->rw->flags; rbx still holds kIsaMask).
+            code.mov(r9, rdx);
+            code.and_(r9, rbx);
+            code.test(r9, r9);
+            code.jz(slow_path, Near);
+            code.mov(r10.cvt32(), dword[r9]);
+            code.test(r10.cvt8(), 1);
+            code.jnz(check_init, Near);
+            code.mov(r9, qword[rcx]);           // cls->ISA()
+            code.and_(r9, rbx);
+            code.test(r9, r9);
+            code.jz(slow_path, Near);
+            code.mov(r9, qword[r9 + 0x20]);     // meta->bits
+            code.and_(r9, rbx);
+            code.test(r9, r9);
+            code.jz(slow_path, Near);
+            code.mov(r10.cvt32(), dword[r9]);
+            code.L(check_init);
+            code.test(r10.cvt32(), 0x20000000u);
+            code.jz(slow_path, Near);           // !RW_INITIALIZED
+
+            // 6. Publish TLS deferred autorelease with cameFromRootAutorelease=1 (| 3).
+            code.mov(rcx, rdi);
+            code.mov(rbx, kTlsObjMask);
+            code.and_(rcx, rbx);
+            code.or_(rcx, 3);
+            LoadGuestX(r10, 30);
+            code.mov(qword[r8 + 0x160], rcx);
+            code.mov(qword[r8 + 0x168], r10);
+
+            code.L(fast_ret);
+            emit_ret();
+
+            code.L(slow_path);
+            emit_rv_prologue_fallback();
+            break;
+        }
+        case HK::ObjcOptClass: {
+            perf_name = "a64_inline_objc_opt_class";
+            Xbyak::Label fast_ret, slow_path;
+            LoadGuestX(rdi, 0);
+            code.test(rdi, rdi);
+            code.jz(fast_ret, Near);            // nil -> return 0 (x0 already 0)
+            code.js(slow_path, Near);           // tagged pointer -> entry_pc + 4
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rax, qword[rsi]);          // raw_isa
+            code.mov(rbx, kIsaMask);
+            code.and_(rax, rbx);                // cls
+            code.test(rax, rax);
+            code.jz(slow_path, Near);
+            code.movsx(ecx, code.word[rax + 0x1e]);  // ldrsh w9, [cls, #0x1e]
+            code.test(ecx, ecx);
+            code.jns(slow_path, Near);          // bit 15 == 0 -> custom +class/-class
+            code.test(cl, 4);                   // bit 2 = metaclass/class-object
+            code.jnz(fast_ret, Near);           // class object returns self (x0 unchanged)
+            StoreGuestX(0, rax);                // instance returns cls
+            code.L(fast_ret);
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);       // w[0] was `cbz x0` and x0 != 0 -> zero replay
+            break;
+        }
+        case HK::ObjcOptIsKindOfClass: {
+            perf_name = "a64_inline_objc_opt_isKindOfClass";
+            Xbyak::Label loop, ret_false, ret_true, slow_path;
+            LoadGuestX(rdi, 0);                 // obj
+            code.test(rdi, rdi);
+            code.jz(ret_false, Near);           // nil -> return 0
+            code.js(slow_path, Near);           // tagged pointer -> entry_pc + 4 (`mov x2, x1`)
+            LoadGuestX(rdx, 1);                 // target cls (x1)
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rax, qword[rsi]);          // raw_isa
+            code.mov(rbx, kIsaMask);
+            code.and_(rax, rbx);                // cls
+            code.test(rax, rax);
+            code.jz(slow_path, Near);
+            code.movsx(ecx, code.word[rax + 0x1e]);  // ldrsh w9, [cls, #0x1e]
+            code.test(ecx, ecx);
+            code.jns(slow_path, Near);          // bit 15 == 0 -> custom -isKindOfClass:
+            code.L(loop);
+            code.cmp(rax, rdx);
+            code.je(ret_true, Near);
+            code.mov(rax, qword[rax + 8]);      // cls = cls->superclass
+            code.test(rax, rax);
+            code.jnz(loop);
+            code.L(ret_false);
+            code.xor_(eax, eax);
+            StoreGuestX(0, rax);
+            emit_ret();
+            code.L(ret_true);
+            code.mov(eax, 1);
+            StoreGuestX(0, rax);
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);       // w[0] was `cbz x0` and x0 != 0 -> zero replay
             break;
         }
         case HK::None:

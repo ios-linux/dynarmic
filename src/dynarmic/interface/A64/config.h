@@ -390,6 +390,9 @@ struct UserConfig {
         RecTrylock = 19,
         RecUnlock = 20,
         RecTryUnlock4Objc = 21,
+        ObjcAutorelease = 22,
+        ObjcOptClass = 23,
+        ObjcOptIsKindOfClass = 24,
     };
     struct InlineHookEntry {
         std::uint64_t entry_pc = 0;
