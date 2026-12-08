@@ -393,6 +393,9 @@ struct UserConfig {
         ObjcAutorelease = 22,
         ObjcOptClass = 23,
         ObjcOptIsKindOfClass = 24,
+        AlignedAlloc = 25,
+        PosixMemalign = 26,
+        ZoneMemalign = 27,
     };
     struct InlineHookEntry {
         std::uint64_t entry_pc = 0;

@@ -1494,7 +1494,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         case HK::Realloc:
         case HK::ZoneRealloc: {
             perf_name = (match.hook_kind == HK::Realloc) ? "a64_inline_gheap_realloc" : "a64_inline_gheap_zone_realloc";
-            Xbyak::Label slow_path, grow_path;
+            Xbyak::Label slow_path, grow_path, null_alloc;
             emit_load_tsd(r8);
             code.test(r8, r8);
             code.jz(slow_path, Near);
@@ -1514,6 +1514,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
                 code.and_(rdi, rbx);
                 LoadGuestX(rcx, 1);              // size
             }
+            code.test(rdi, rdi);
+            code.jz(null_alloc, Near);           // realloc(NULL, size) -> malloc(size)
             code.mov(rax, kGheapLo);
             code.mov(rsi, rdi);
             code.sub(rsi, rax);
@@ -1587,6 +1589,96 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             code.mov(qword[r8 + rdx * 8], r11);  // tc->head[old_class] = old
             code.inc(dword[r8 + 320 + rdx * 4]); // tc->count[old_class]++
             StoreGuestX(0, rbx);                 // return new_ptr
+            emit_ret();
+            code.L(null_alloc);
+            emit_gheap_pop(slow_path);
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::AlignedAlloc:
+        case HK::ZoneMemalign: {
+            perf_name = (match.hook_kind == HK::AlignedAlloc) ? "a64_inline_gheap_aligned_alloc" : "a64_inline_gheap_zone_memalign";
+            Xbyak::Label slow_path, do_pop;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            if (match.hook_kind == HK::ZoneMemalign) {
+                LoadGuestX(rdi, 0);              // zone
+                code.mov(rbx, kTbi);
+                code.and_(rdi, rbx);
+                emit_check_zone(slow_path, false);
+                LoadGuestX(rax, 1);              // align
+                LoadGuestX(rcx, 2);              // size
+            } else {
+                LoadGuestX(rax, 0);              // align
+                LoadGuestX(rcx, 1);              // size
+            }
+            code.cmp(rax, 16);
+            code.jbe(do_pop, Near);              // align <= 16: gheap slabs are 16B-aligned
+            code.cmp(rax, 4096);
+            code.ja(slow_path, Near);            // align > 4096 -> native gh_memalign
+            code.lea(rdx, ptr[rax - 1]);
+            code.test(rax, rdx);
+            code.jnz(slow_path, Near);           // non-power-of-two -> native
+            code.cmp(rcx, rax);
+            code.ja(slow_path, Near);            // size > align -> native next-pow2 class
+            code.mov(rcx, rax);                  // power-of-two class of size `align` is `align`-aligned
+            code.L(do_pop);
+            emit_gheap_pop(slow_path);
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::PosixMemalign: {
+            perf_name = "a64_inline_gheap_posix_memalign";
+            Xbyak::Label slow_path, do_pop;
+            emit_load_tsd(r8);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.mov(r8, qword[r8 + kHeapTsdOff]);
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            LoadGuestX(r9, 0);                   // void **memptr
+            code.mov(rbx, kTbi);
+            code.and_(r9, rbx);
+            code.test(r9, r9);
+            code.jz(slow_path, Near);            // NULL memptr -> native
+            LoadGuestX(rax, 1);                  // align
+            code.cmp(rax, 8);
+            code.jb(slow_path, Near);            // align < 8 -> EINVAL natively
+            code.lea(rdx, ptr[rax - 1]);
+            code.test(rax, rdx);
+            code.jnz(slow_path, Near);           // non-power-of-two -> EINVAL natively
+            LoadGuestX(rcx, 2);                  // size
+            code.cmp(rax, 16);
+            code.jbe(do_pop, Near);              // align in {8, 16}
+            code.cmp(rax, 4096);
+            code.ja(slow_path, Near);
+            code.cmp(rcx, rax);
+            code.ja(slow_path, Near);
+            code.mov(rcx, rax);
+            code.L(do_pop);
+            code.cmp(rcx, kGheapMaxSmall);
+            code.ja(slow_path, Near);
+            code.lea(rax, ptr[rcx + 15]);
+            code.shr(rax, 4);
+            code.mov(rdx, qword[r8 + 480]);      // g_class_of
+            code.movzx(edx, code.byte[rdx + rax]);
+            code.mov(rax, qword[r8 + rdx * 8]);  // b = tc->head[c]
+            code.test(rax, rax);
+            code.jz(slow_path, Near);
+            code.mov(rsi, qword[rax]);           // b->next
+            code.mov(qword[r8 + rdx * 8], rsi);  // tc->head[c] = b->next
+            code.dec(dword[r8 + 320 + rdx * 4]); // tc->count[c]--
+            code.xor_(ecx, ecx);
+            code.mov(qword[rax], rcx);           // clear FreeBlock.next
+            code.mov(qword[rax + 8], rcx);       // clear FreeBlock.magic
+            code.mov(qword[r9], rax);            // *memptr = b
+            StoreGuestX(0, rcx);                 // return 0 (success)
             emit_ret();
             code.L(slow_path);
             emit_fallback(match.slow_pc);
