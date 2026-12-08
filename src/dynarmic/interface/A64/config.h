@@ -396,6 +396,8 @@ struct UserConfig {
         AlignedAlloc = 25,
         PosixMemalign = 26,
         ZoneMemalign = 27,
+        ObjcOptSelf = 28,
+        PlatformMemset = 29,
     };
     struct InlineHookEntry {
         std::uint64_t entry_pc = 0;

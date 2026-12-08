@@ -2073,6 +2073,62 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             emit_fallback(match.slow_pc);       // w[0] was `cbz x0` and x0 != 0 -> zero replay
             break;
         }
+        case HK::ObjcOptSelf: {
+            perf_name = "a64_inline_objc_opt_self";
+            Xbyak::Label fast_ret, slow_path;
+            LoadGuestX(rdi, 0);
+            code.test(rdi, rdi);
+            code.jle(fast_ret, Near);               // nil (0) or tagged pointer (<0) -> return x0 unchanged
+            code.mov(rsi, rdi);
+            code.mov(rbx, kTbi);
+            code.and_(rsi, rbx);
+            code.mov(rax, qword[rsi]);              // raw_isa
+            code.mov(rbx, kIsaMask);
+            code.and_(rax, rbx);                    // cls
+            code.test(rax, rax);
+            code.jz(slow_path, Near);
+            code.movsx(ecx, code.word[rax + 0x1e]); // ldrsh w8, [cls, #0x1e]
+            code.test(ecx, ecx);
+            code.jns(slow_path, Near);              // bit 15 == 0 -> custom -self/+self
+            code.L(fast_ret);
+            emit_ret();
+            code.L(slow_path);
+            emit_fallback(match.slow_pc);           // entry_pc + 28 (slow path takes x0 untouched)
+            break;
+        }
+        case HK::PlatformMemset: {
+            perf_name = "a64_inline_platform_memset";
+            Xbyak::Label done, ms1, ms_rep;
+            LoadGuestX(rcx, 2);                     // len (x2)
+            code.test(rcx, rcx);
+            code.jz(done, Near);
+            LoadGuestX(rdi, 0);                     // dst (x0; guest x0 kept untouched as return value)
+            code.mov(rbx, kTbi);
+            code.and_(rdi, rbx);
+            LoadGuestX(rax, 1);                     // fill byte (w1 -> al)
+            code.movzx(eax, al);
+            code.cmp(rcx, 8);
+            code.jb(ms1, Near);
+            code.cmp(rcx, 16);
+            code.ja(ms_rep, Near);
+            code.mov(rdx, u64(0x0101010101010101ull));
+            code.imul(rax, rdx);
+            code.mov(qword[rdi], rax);
+            code.mov(qword[rdi + rcx - 8], rax);
+            code.jmp(done, Near);
+            code.L(ms_rep);
+            code.rep();
+            code.stosb();
+            code.jmp(done, Near);
+            code.L(ms1);
+            code.mov(code.byte[rdi], al);
+            code.inc(rdi);
+            code.dec(rcx);
+            code.jnz(ms1);
+            code.L(done);
+            emit_ret();
+            break;
+        }
         case HK::None:
             emit_fallback(match.slow_pc);
             break;
