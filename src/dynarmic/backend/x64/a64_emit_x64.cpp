@@ -712,6 +712,49 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         emit_fallback(entry_pc + 4);
     };
 
+    // Inv 159: inline AutoreleasePoolPage::moveTLSAutoreleaseToPool fast path.
+    // Spills a pending ReturnAutoreleaseInfo in (r9 = TSD[0x2c], r10 = TSD[0x2d]) onto
+    // hotPage() = TSD[0x2b] (`AutoreleasePoolPageData`: magic @ +0x00 == 0xa1a1a1a1,
+    // next @ +0x10, begin = page + 0x38, end = page + 0x1000 — verified against iOS 27.2 libobjc).
+    // Preserves r8 (tsd), rdi, rbx, rcx, rdx; clobbers rax, rsi, r9, r10, r11.
+    // On any blocked/sentinel/empty/full/unaligned state, jumps to slow_path with ZERO writes.
+    auto emit_spill_tls_to_pool = [&](Xbyak::Label& slow_path) {
+        code.test(r9, r9);
+        code.jle(slow_path, Near);           // rejects 0, -1 (blockedInfo), and bit-63 tagged
+        code.test(r9.cvt8(), 1);
+        code.jz(slow_path, Near);            // requires ReturnAutoreleaseInfo::hasValue (bit 0)
+        code.mov(rax, kTlsObjMask);
+        code.and_(r9, rax);                  // prev_obj = tls0 & 0x7ffffffffffffffc
+        code.cmp(r9, 0x10000);
+        code.jb(slow_path, Near);            // rejects sentinels 1..3 and invalid low pointers
+
+        code.mov(rax, qword[r8 + 0x158]);    // hotPage = TSD[0x2b]
+        code.cmp(rax, 0x10000);
+        code.jb(slow_path, Near);            // rejects nullptr (0) and EMPTY_POOL_PLACEHOLDER (1)
+        code.test(rax.cvt32(), 0xfffu);
+        code.jnz(slow_path, Near);           // AutoreleasePoolPage is 4096-byte aligned
+        code.cmp(dword[rax], 0xa1a1a1a1u);   // page->magic.m[0]
+        code.jne(slow_path, Near);
+
+        code.mov(rsi, qword[rax + 0x10]);    // next = page->next
+        code.lea(r11, ptr[rax + 0x38]);      // begin() = page + sizeof(AutoreleasePoolPageData)
+        code.cmp(rsi, r11);
+        code.jb(slow_path, Near);
+        code.lea(r11, ptr[rax + 0x1000]);    // end() = page + PAGE_MAX_SIZE
+        code.cmp(rsi, r11);
+        code.jae(slow_path, Near);           // full page -> guest autoreleaseFullPage
+        code.test(rsi.cvt8(), 7);
+        code.jnz(slow_path, Near);           // 8-byte slot alignment
+
+        // Commit atomically (cannot fail): *next++ = prev_obj; clear TSD[0x2c..0x2d].
+        code.mov(qword[rsi], r9);
+        code.add(rsi, 8);
+        code.mov(qword[rax + 0x10], rsi);
+        code.xor_(r10.cvt32(), r10.cvt32());
+        code.mov(qword[r8 + 0x160], r10);
+        code.mov(qword[r8 + 0x168], r10);
+    };
+
     const char* perf_name = "a64_inline_objc_arc";
 
     if (match.kind == InlineArcKind::RetainX) {
@@ -792,7 +835,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         emit_fallback(entry_pc + 8);
     } else if (match.kind == InlineArcKind::ClaimRV) {
         perf_name = "a64_inline_objc_claimRV";
-        Xbyak::Label have_pending, do_retain, retain_retry, fast_ret, retain_slow, slow_path;
+        Xbyak::Label have_pending, stale_tls, do_retain, retain_retry, fast_ret, retain_slow, slow_path;
         emit_load_tsd(r8);
         code.test(r8, r8);
         code.jz(slow_path, Near);
@@ -809,13 +852,16 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         LoadGuestX(rax, 30);
         code.sub(rax, r10);
         code.cmp(rax, 4);
-        code.jne(slow_path, Near);  // stale TLS -> fallback untouched to moveTLSAutoreleaseToPool
+        code.jne(stale_tls, Near);  // stale TLS -> inline spill to hotPage() + fall into do_retain
         code.test(r9.cvt8(), 1);
         code.jz(slow_path, Near);
         code.xor_(ecx, ecx);
         code.mov(qword[r8 + 0x160], rcx);
         code.mov(qword[r8 + 0x168], rcx);
         emit_ret();
+
+        code.L(stale_tls);
+        emit_spill_tls_to_pool(slow_path);
 
         // Clean unclaimed return: inline objc_retain_x0 directly.
         code.L(do_retain);
@@ -863,13 +909,17 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
     } else if (match.kind == InlineArcKind::AutoreleaseRV || match.kind == InlineArcKind::RetainAutoreleaseRV) {
         const bool do_retain = (match.kind == InlineArcKind::RetainAutoreleaseRV);
         perf_name = do_retain ? "a64_inline_objc_retainAutoreleaseRV" : "a64_inline_objc_autoreleaseRV";
-        Xbyak::Label check_init, publish_tls, rarv_cas, rarv_retained, fast_ret, slow_path;
+        Xbyak::Label tls_clean, check_init, publish_tls, rarv_cas, rarv_retained, fast_ret, slow_path;
         emit_load_tsd(r8);
         code.test(r8, r8);
         code.jz(slow_path, Near);
         code.mov(r9, qword[r8 + 0x160]);
-        code.or_(r9, qword[r8 + 0x168]);
-        code.jnz(slow_path, Near);  // non-empty TLS -> run moveTLSAutoreleaseToPool in guest
+        code.mov(r10, qword[r8 + 0x168]);
+        code.mov(rax, r9);
+        code.or_(rax, r10);
+        code.jz(tls_clean, Near);
+        emit_spill_tls_to_pool(slow_path);
+        code.L(tls_clean);
 
         LoadGuestX(rdi, 0);
         code.test(rdi, rdi);
@@ -1880,7 +1930,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         }
         case HK::ObjcAutorelease: {
             perf_name = "a64_inline_objc_autorelease";
-            Xbyak::Label check_init, fast_ret, slow_path;
+            Xbyak::Label tls_clean, check_init, fast_ret, slow_path;
             // 1. Nil / tagged pointer: return x0 untouched BEFORE touching TLS.
             LoadGuestX(rdi, 0);
             code.test(rdi, rdi);
@@ -1908,13 +1958,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             code.test(r9, r9);
             code.jz(fast_ret, Near);
 
-            // 4. Require empty TLS (excludes both pending TLS item and blockedInfo == -1).
+            // 4. Spill any pending TLS ReturnAutoreleaseInfo into hotPage() (matches libobjc order:
+            //    after nil/tagged/immortal early returns, before RW_INITIALIZED and new TLS publish).
+            //    emit_spill_tls_to_pool preserves r8, rdi, rbx, rcx, rdx.
             emit_load_tsd(r8);
             code.test(r8, r8);
             code.jz(slow_path, Near);
             code.mov(r9, qword[r8 + 0x160]);
-            code.or_(r9, qword[r8 + 0x168]);
-            code.jnz(slow_path, Near);
+            code.mov(r10, qword[r8 + 0x168]);
+            code.mov(rax, r9);
+            code.or_(rax, r10);
+            code.jz(tls_clean, Near);
+            emit_spill_tls_to_pool(slow_path);
+            code.L(tls_clean);
 
             // 5. Check RW_INITIALIZED (bit 29 on rw->flags or meta->rw->flags; rbx still holds kIsaMask).
             code.mov(r9, rdx);
