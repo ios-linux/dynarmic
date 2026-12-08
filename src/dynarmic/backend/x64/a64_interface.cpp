@@ -691,10 +691,27 @@ private:
             }
             l0e = &L0Slot(current_location.Value());
             if (l0e->desc == current_location.Value()) {
-                if (count) {
-                    Count(shared->stats.l0_hits);
+                // Inv 162: if a colliding block evicted this PC from FastDispatchTable, refill it under shared->mutex
+                // (checking invalidate_gen to stay Speed-8 safe); otherwise every subsequent FastDispatch miss traps
+                // into C++ LookupBlockThunk forever while L0 masks the refill.
+                if (emitter.FastDispatchProbe(current_location.Value()) != l0e->ep && lock.try_lock()) {
+                    if (shared->invalidate_gen == l0_gen) {
+                        emitter.FastDispatchFill(current_location.Value(), l0e->ep);
+                        RecordFill(current_location.Value(), l0e->ep, 4);
+                    } else {
+                        l0.fill(L0Entry{~0ull, nullptr});
+                        l0_gen = shared->invalidate_gen;
+                        lock.unlock();
+                        l0e = nullptr;
+                    }
                 }
-                return l0e->ep;
+                if (l0e) {
+                    if (count) {
+                        Count(shared->stats.l0_hits);
+                    }
+                    return l0e->ep;
+                }
+                l0e = &L0Slot(current_location.Value());
             }
         }
         if (fd) {

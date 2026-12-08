@@ -2129,6 +2129,41 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             emit_ret();
             break;
         }
+        case HK::PlatformStrlen: {
+            perf_name = "a64_inline_platform_strlen";
+            Xbyak::Label loop, done;
+            LoadGuestX(rdi, 0);                     // s (x0)
+            code.mov(rbx, kTbi);
+            code.and_(rdi, rbx);                    // TBI-masked start ptr
+            code.mov(rsi, rdi);                     // save start ptr
+            code.mov(ecx, edi);
+            code.and_(ecx, 15);                     // misalign = start & 15 (0..15)
+            code.and_(rdi, -16);                    // aligned = start & ~15 (same page, never crosses guard)
+            code.pxor(xmm0, xmm0);
+            code.movdqa(xmm1, xword[rdi]);
+            code.pcmpeqb(xmm1, xmm0);
+            code.pmovmskb(eax, xmm1);
+            code.shr(eax, cl);                      // discard bytes before start
+            code.test(eax, eax);
+            code.jnz(done, Near);
+            code.L(loop);
+            code.add(rdi, 16);
+            code.movdqa(xmm1, xword[rdi]);
+            code.pcmpeqb(xmm1, xmm0);
+            code.pmovmskb(eax, xmm1);
+            code.test(eax, eax);
+            code.jz(loop);
+            code.bsf(eax, eax);
+            code.sub(rdi, rsi);
+            code.add(rax, rdi);
+            StoreGuestX(0, rax);
+            emit_ret();
+            code.L(done);
+            code.bsf(eax, eax);
+            StoreGuestX(0, rax);
+            emit_ret();
+            break;
+        }
         case HK::None:
             emit_fallback(match.slow_pc);
             break;
@@ -2276,7 +2311,8 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // execute stale absolute Imm64s (warm MAPERR root cause).
     std::vector<PersistEntry> entries;
     entries.reserve(block_descriptors.size());
-    std::vector<bool> in_persisted(code_size - base_off, false);
+    std::vector<std::pair<u64, u64>> persisted_ranges;
+    persisted_ranges.reserve(block_descriptors.size());
     // Speed 7: registered static blocks live only in lf_map + the live bitset
     std::vector<std::pair<IR::LocationDescriptor, BlockDescriptor>> all_blocks(block_descriptors.begin(), block_descriptors.end());
     for (size_t i = 0; static_image.active && i < static_image.n_blocks; i++) {
@@ -2304,14 +2340,31 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             continue;
         }
         const u64 eend = std::min(eoff + static_cast<u64>(e.size), code_size);
-        for (u64 i = eoff; i < eend; i++) {
-            in_persisted[i - base_off] = true;
+        if (eoff < eend) {
+            persisted_ranges.emplace_back(eoff, eend);
         }
         entries.push_back(e);
     }
     if (entries.empty()) {
         return 0;
     }
+    std::sort(persisted_ranges.begin(), persisted_ranges.end());
+    {
+        size_t out = 0;
+        for (const auto& r : persisted_ranges) {
+            if (out == 0 || r.first > persisted_ranges[out - 1].second) {
+                persisted_ranges[out++] = r;
+            } else if (r.second > persisted_ranges[out - 1].second) {
+                persisted_ranges[out - 1].second = r.second;
+            }
+        }
+        persisted_ranges.resize(out);
+    }
+    const auto is_persisted = [&](u64 off) -> bool {
+        const auto it = std::upper_bound(persisted_ranges.begin(), persisted_ranges.end(), off,
+                                         [](u64 v, const std::pair<u64, u64>& r) { return v < r.first; });
+        return it != persisted_ranges.begin() && off < std::prev(it)->second;
+    };
 
     // Drop reloc entries whose Imm64 sits outside the saved slab (prelude / truncated).
     std::vector<RelocEntry> relocs;
@@ -2346,7 +2399,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             return;
         }
         const u64 fault_off = fault_rip - begin_u;
-        if (fault_off < base_off || !in_persisted[fault_off - base_off]) {
+        if (fault_off < base_off || !is_persisted(fault_off)) {
             return;
         }
         if (info.resume_rip < begin_u || info.resume_rip > end_u + 64) {
@@ -2383,7 +2436,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     if (atomic_patch_sites) {
         for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
             const u64 site_addr = reinterpret_cast<u64>(site);
-            if (kind != PatchInformation::MOV_RCX && site_addr >= begin_u + base_off && site_addr + 8 <= end_u && in_persisted[site_addr - begin_u - base_off]) {
+            if (kind != PatchInformation::MOV_RCX && site_addr >= begin_u + base_off && site_addr + 8 <= end_u && is_persisted(site_addr - begin_u)) {
                 const u64 head = UnlinkedHead(IR::LocationDescriptor{target});
                 std::memcpy(slab.data() + (site_addr - begin_u - base_off), &head, 8);
             }
@@ -2402,7 +2455,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         const RelocKind ret_kind = UnlinkedRsbTarget() == terminal_handler_fast_dispatch_hint ? RelocKind::TermFastDispatch : RelocKind::ReturnFromRun;
         for_each_site([&](u64, PatchInformation::Kind kind, CodePtr site) {
             const u64 sa = reinterpret_cast<u64>(site);
-            if (kind != PatchInformation::MOV_RCX || sa < begin_u + base_off || sa + 10 > end_u || !in_persisted[sa - begin_u - base_off]) {
+            if (kind != PatchInformation::MOV_RCX || sa < begin_u + base_off || sa + 10 > end_u || !is_persisted(sa - begin_u)) {
                 return;
             }
             std::memcpy(slab.data() + (sa + 2 - begin_u - base_off), &ret, 8);
@@ -2422,7 +2475,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     std::vector<LinkPersist> links;
     for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
         const u64 sa = reinterpret_cast<u64>(site);
-        if (sa < begin_u + base_off || sa + (kind == PatchInformation::MOV_RCX ? 10 : 8) > end_u || !in_persisted[sa - begin_u - base_off]) {
+        if (sa < begin_u + base_off || sa + (kind == PatchInformation::MOV_RCX ? 10 : 8) > end_u || !is_persisted(sa - begin_u)) {
             return;
         }
         LinkPersist l{};
@@ -3669,17 +3722,34 @@ static inline void FastDispatchStore16(void* p, __m128i v) {
     asm volatile("movdqa %1, %0" : "=m"(*static_cast<__m128i*>(p)) : "x"(v) : "memory");
 }
 
+// Inv 162: 2-way partner slot in the same 32-byte half-cacheline (fast_dispatch_table is page-aligned and power-of-2).
+static inline void* FastDispatchAltSlot(void* p) {
+    return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p) ^ 16u);
+}
+
 CodePtr A64EmitX64::FastDispatchProbe(u64 location_descriptor) const {
-    const __m128i v = FastDispatchLoad16(FastDispatchSlot(location_descriptor));
-    if (~static_cast<u64>(_mm_cvtsi128_si64(v)) != location_descriptor) {
-        return nullptr;
+    FastDispatchEntry* s0 = FastDispatchSlot(location_descriptor);
+    const __m128i v0 = FastDispatchLoad16(s0);
+    if (~static_cast<u64>(_mm_cvtsi128_si64(v0)) == location_descriptor) {
+        return reinterpret_cast<CodePtr>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(v0, v0)));
     }
-    return reinterpret_cast<CodePtr>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)));
+    const __m128i v1 = FastDispatchLoad16(FastDispatchAltSlot(s0));
+    if (~static_cast<u64>(_mm_cvtsi128_si64(v1)) == location_descriptor) {
+        return reinterpret_cast<CodePtr>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(v1, v1)));
+    }
+    return nullptr;
 }
 
 void A64EmitX64::FastDispatchFill(u64 location_descriptor, CodePtr code_ptr) {
-    FastDispatchStore16(FastDispatchSlot(location_descriptor),
-                        _mm_set_epi64x(static_cast<s64>(reinterpret_cast<u64>(code_ptr)), static_cast<s64>(~location_descriptor)));
+    FastDispatchEntry* s0 = FastDispatchSlot(location_descriptor);
+    const __m128i nv = _mm_set_epi64x(static_cast<s64>(reinterpret_cast<u64>(code_ptr)), static_cast<s64>(~location_descriptor));
+    const __m128i v0 = FastDispatchLoad16(s0);
+    const u64 k0 = static_cast<u64>(_mm_cvtsi128_si64(v0));
+    if (k0 != 0 && ~k0 != location_descriptor) {
+        // Demote displaced way-0 entry into way-1 before updating way-0 (both remain valid live entries throughout).
+        FastDispatchStore16(FastDispatchAltSlot(s0), v0);
+    }
+    FastDispatchStore16(s0, nv);
 }
 
 void A64EmitX64::ClearFastDispatchTable() {
@@ -3794,7 +3864,17 @@ void A64EmitX64::GenTerminalHandlers() {
         if (conf.shared_translations) {
             // Entries are read and written as one aligned 16-byte access (atomic on AVX-capable x86): another
             // thread may be replacing the entry. xmm0/xmm1 are dead between blocks.
-            Xbyak::Label shared_miss;
+            // Inv 162: 2-way probe within the same 32-byte half-cacheline (rdx and rdx ^ 16) eliminates 2-block ping-pong.
+            Xbyak::Label way1_check, shared_miss;
+            code.movdqa(xmm0, xword[rdx]);
+            code.movq(rax, xmm0);
+            code.not_(rax);
+            code.cmp(rbx, rax);
+            code.jne(way1_check);
+            code.pextrq(rax, xmm0, 1);
+            code.jmp(rax);
+            code.L(way1_check);
+            code.xor_(rdx, static_cast<u32>(sizeof(FastDispatchEntry)));
             code.movdqa(xmm0, xword[rdx]);
             code.movq(rax, xmm0);
             code.not_(rax);
@@ -3804,6 +3884,7 @@ void A64EmitX64::GenTerminalHandlers() {
             code.jmp(rax);
             code.L(shared_miss);
             if (!GetBlockFillsFastDispatch()) {
+                code.xor_(rdx, static_cast<u32>(sizeof(FastDispatchEntry)));
                 code.push(rdx);  // Perf 14: rdx (the entry) is caller-saved; rbp is a pinned guest register
                 code.sub(rsp, 8);
             }
@@ -4803,7 +4884,8 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
         code.DisableWriting();
         auto& entry = (*fast_dispatch_table_lookup)(location.Value());
         if (conf.shared_translations) {
-            _mm_store_si128(reinterpret_cast<__m128i*>(&entry), _mm_setzero_si128());
+            FastDispatchStore16(&entry, _mm_setzero_si128());
+            FastDispatchStore16(FastDispatchAltSlot(&entry), _mm_setzero_si128());
         } else {
             entry = {};
         }
