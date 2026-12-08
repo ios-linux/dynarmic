@@ -2567,10 +2567,11 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     }
     std::fclose(f);
     if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
-        size_t gap = 0;
-        for (bool p : in_persisted) {
-            if (!p) gap++;
+        size_t covered = 0;
+        for (const auto& r : persisted_ranges) {
+            covered += static_cast<size_t>(r.second - r.first);
         }
+        const size_t gap = static_cast<size_t>(code_size - base_off) - covered;
         std::fprintf(stderr,
                      "a64jitcache: save blocks=%zu fm=%zu relocs=%zu scrubbed_gap=%zu/%llu const_pool=%llu\n",
                      entries.size(), fm_entries.size(), relocs.size(), gap,
