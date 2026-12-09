@@ -524,24 +524,22 @@ void EmitX64::EmitAddCycles(size_t cycles) {
     code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
 }
 
-Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
-    Xbyak::Label pass;
-
+void EmitX64::EmitCondTo(IR::Cond cond, Xbyak::Label& pass) {
     if (host_flags_hold_nzcv) {
         // x86Sim Perf 21: CF is the guest's C here (subtractions inverted it before capturing), ZF/SF/OF are Z/N/V
         switch (cond) {
-        case IR::Cond::EQ: code.jz(pass, code.T_NEAR); return pass;
-        case IR::Cond::NE: code.jnz(pass, code.T_NEAR); return pass;
-        case IR::Cond::CS: code.jc(pass, code.T_NEAR); return pass;
-        case IR::Cond::CC: code.jnc(pass, code.T_NEAR); return pass;
-        case IR::Cond::MI: code.js(pass, code.T_NEAR); return pass;
-        case IR::Cond::PL: code.jns(pass, code.T_NEAR); return pass;
-        case IR::Cond::VS: code.jo(pass, code.T_NEAR); return pass;
-        case IR::Cond::VC: code.jno(pass, code.T_NEAR); return pass;
-        case IR::Cond::GE: code.jge(pass, code.T_NEAR); return pass;
-        case IR::Cond::LT: code.jl(pass, code.T_NEAR); return pass;
-        case IR::Cond::GT: code.jg(pass, code.T_NEAR); return pass;
-        case IR::Cond::LE: code.jle(pass, code.T_NEAR); return pass;
+        case IR::Cond::EQ: code.jz(pass, code.T_NEAR); return;
+        case IR::Cond::NE: code.jnz(pass, code.T_NEAR); return;
+        case IR::Cond::CS: code.jc(pass, code.T_NEAR); return;
+        case IR::Cond::CC: code.jnc(pass, code.T_NEAR); return;
+        case IR::Cond::MI: code.js(pass, code.T_NEAR); return;
+        case IR::Cond::PL: code.jns(pass, code.T_NEAR); return;
+        case IR::Cond::VS: code.jo(pass, code.T_NEAR); return;
+        case IR::Cond::VC: code.jno(pass, code.T_NEAR); return;
+        case IR::Cond::GE: code.jge(pass, code.T_NEAR); return;
+        case IR::Cond::LT: code.jl(pass, code.T_NEAR); return;
+        case IR::Cond::GT: code.jg(pass, code.T_NEAR); return;
+        case IR::Cond::LE: code.jle(pass, code.T_NEAR); return;
         default: break;  // HI/LS (C and Z together): from the stored NZCV below
         }
     }
@@ -601,7 +599,11 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
         ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));
         break;
     }
+}
 
+Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
+    Xbyak::Label pass;
+    EmitCondTo(cond, pass);
     return pass;
 }
 

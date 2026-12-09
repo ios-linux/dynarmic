@@ -104,6 +104,33 @@ struct EmitContext {
     void SetPinnedAddImm(const IR::Inst* inst, s32 delta) {
         pinned_add_imms.insert_or_assign(inst, delta);
     }
+
+    // x86Sim Inv 171 (F1-P0-1): fuse single-use IsZero + SetCheckBit/SideExitIfBit directly to
+    // ZF-only test/cmp (eliminating sete + movzx + dead [rsp+check_bit] stack store).
+    enum class IsZeroKind : u8 { None, FlagsOnly, DirectPinned, DirectGuestReg };
+    struct IsZeroOpt {
+        IsZeroKind kind = IsZeroKind::None;
+        Xbyak::Reg64 pinned_reg{0};
+        std::ptrdiff_t guest_r15_off = 0;
+    };
+    tsl::robin_map<const IR::Inst*, IsZeroOpt> is_zero_opts;
+    tsl::robin_set<const IR::Inst*> check_bit_zf_only;
+    IsZeroOpt GetIsZeroOpt(const IR::Inst* inst) const {
+        if (is_zero_opts.empty()) {
+            return {};
+        }
+        const auto it = is_zero_opts.find(inst);
+        return it != is_zero_opts.end() ? it->second : IsZeroOpt{};
+    }
+    void SetIsZeroOpt(const IR::Inst* inst, IsZeroOpt opt) {
+        is_zero_opts.insert_or_assign(inst, opt);
+    }
+    bool IsCheckBitZfOnly(const IR::Inst* inst) const {
+        return !check_bit_zf_only.empty() && check_bit_zf_only.count(inst) > 0;
+    }
+    void SetCheckBitZfOnly(const IR::Inst* inst) {
+        check_bit_zf_only.insert(inst);
+    }
 };
 
 using SharedLabel = std::shared_ptr<Xbyak::Label>;
@@ -178,6 +205,7 @@ protected:
     virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
     void EmitAddCycles(size_t cycles);
     Xbyak::Label EmitCond(IR::Cond cond);
+    void EmitCondTo(IR::Cond cond, Xbyak::Label& pass);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)

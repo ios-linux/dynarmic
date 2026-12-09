@@ -25,7 +25,7 @@ struct TranslatorVisitor final {
     TranslationOptions options;
     // x86Sim: side exits taken so far in this block (TranslationOptions::max_side_exits)
     size_t side_exits = 0;
-    bool CanSideExit();
+    bool CanSideExit(s64 offset);
 
     bool InterpretThisInstruction();
     bool UnpredictableInstruction();
