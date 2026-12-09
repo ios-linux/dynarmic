@@ -234,6 +234,15 @@ public:
         u32 persistable = 0; // x86Sim: no host calls, may go to the persistent cache (was a separate vector)
     };
 
+    // x86Sim Perf 21 + Inv 175 (K2): live host RFLAGS from preceding integer op (SetNZCV(GetNZCVFromOp))
+    // or floating-point compare (SetNZCV(FPCompare32/64)): EmitCond/SideExitIf/CSEL branch on them directly.
+    enum class HostFlagsMode : u8 { None, IntegerNZCV, FloatCompare };
+    static constexpr bool IsFloatCompareLiveCond(IR::Cond cond) {
+        return cond == IR::Cond::GT || cond == IR::Cond::LE ||
+               cond == IR::Cond::GE || cond == IR::Cond::LT ||
+               cond == IR::Cond::VS || cond == IR::Cond::VC;
+    }
+
     explicit EmitX64(BlockOfCode& code);
     virtual ~EmitX64();
 
@@ -285,14 +294,6 @@ protected:
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)
     std::optional<Xbyak::Reg32> nzcv_pinned;
-    // x86Sim Perf 21 + Inv 175 (K2): live host RFLAGS from preceding integer op (SetNZCV(GetNZCVFromOp))
-    // or floating-point compare (SetNZCV(FPCompare32/64)): EmitCond/SideExitIf/CSEL branch on them directly.
-    enum class HostFlagsMode : u8 { None, IntegerNZCV, FloatCompare };
-    static constexpr bool IsFloatCompareLiveCond(IR::Cond cond) {
-        return cond == IR::Cond::GT || cond == IR::Cond::LE ||
-               cond == IR::Cond::GE || cond == IR::Cond::LT ||
-               cond == IR::Cond::VS || cond == IR::Cond::VC;
-    }
     HostFlagsMode host_flags_mode = HostFlagsMode::None;
     // x86Sim Perf 22 + Inv 172 (H2-1): live host flag holding the check bit from preceding IsZero/TestBit
     EmitContext::CheckBitFlag host_check_bit_flag = EmitContext::CheckBitFlag::None;
