@@ -427,6 +427,9 @@ struct UserConfig {
     /// from code cache) populated with fast_dispatch_table.data() so EmitInlineFastDispatch and
     /// EmitInlineObjCMsgSend load it via 7-byte RIP-relative mov instead of 10-byte movabs + AOT reloc.
     void** external_fast_dispatch_table_ptr = nullptr;
+    /// x86Sim Inv 174 (J2): when true, guest userland PCs are canonical (< 2^48, top byte always 0),
+    /// allowing EmitStaticLocationDescriptor to elide `shl rbx, 8; shr rbx, 8` on every RET/BLR/BR/msgSend.
+    bool canonical_user_pc = false;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

@@ -200,77 +200,57 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
 static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, bool& host_flags_hold_nzcv) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const IR::Cond cond = args[0].GetImmediateCond();
-    // x86Sim Inv 171 (F1-P0-1): reuse live RFLAGS from preceding SetNZCV(GetNZCVFromOp) when
-    // cond matches ARM flags directly (not HI/LS) and neither operand is Imm(0) (whose LoadImmediate
-    // emits flag-clobbering xor). Saves mov eax, r12d + microcoded sahf and preserves RFLAGS.
+    const auto dop1 = ctx.GetDirectOps(inst).op1;
+    // x86Sim Inv 171 (F1-P0-1) + Inv 174 (J2): reuse live RFLAGS from preceding SetNZCV(GetNZCVFromOp)
+    // and support DirectOp (pinned reg / [r15+off]) for then_ (`args[1]`).
+    const bool then_is_imm0 = (dop1.kind == EmitContext::DirectOpKind::None) && args[1].IsImmediate() && args[1].GetImmediateU64() == 0;
     const bool use_live_flags = host_flags_hold_nzcv
         && cond != IR::Cond::HI && cond != IR::Cond::LS
         && cond != IR::Cond::AL && cond != IR::Cond::NV
-        && !(args[1].IsImmediate() && args[1].GetImmediateU64() == 0)
+        && !then_is_imm0
         && !(args[2].IsImmediate() && args[2].GetImmediateU64() == 0);
     const Xbyak::Reg32 nzcv = use_live_flags ? Xbyak::Reg32{0} : ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32();
-    const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(args[2]).changeBit(bitsize);
 
-    if (!use_live_flags) {
-        host_flags_hold_nzcv = false;
-        if (nzcv_pinned) {
-            code.mov(nzcv, *nzcv_pinned);
-        } else {
-            code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    auto emit_cmov_with = [&](const Xbyak::Operand& then_op) {
+        if (!use_live_flags) {
+            host_flags_hold_nzcv = false;
+            if (nzcv_pinned) {
+                code.mov(nzcv, *nzcv_pinned);
+            } else {
+                code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+            }
+            code.LoadRequiredFlagsForCondFromRax(cond);
         }
-        code.LoadRequiredFlagsForCondFromRax(cond);
-    }
+        switch (cond) {
+        case IR::Cond::EQ: code.cmovz(else_, then_op); break;
+        case IR::Cond::NE: code.cmovnz(else_, then_op); break;
+        case IR::Cond::CS: code.cmovc(else_, then_op); break;
+        case IR::Cond::CC: code.cmovnc(else_, then_op); break;
+        case IR::Cond::MI: code.cmovs(else_, then_op); break;
+        case IR::Cond::PL: code.cmovns(else_, then_op); break;
+        case IR::Cond::VS: code.cmovo(else_, then_op); break;
+        case IR::Cond::VC: code.cmovno(else_, then_op); break;
+        case IR::Cond::HI: code.cmova(else_, then_op); break;
+        case IR::Cond::LS: code.cmovna(else_, then_op); break;
+        case IR::Cond::GE: code.cmovge(else_, then_op); break;
+        case IR::Cond::LT: code.cmovl(else_, then_op); break;
+        case IR::Cond::GT: code.cmovg(else_, then_op); break;
+        case IR::Cond::LE: code.cmovle(else_, then_op); break;
+        case IR::Cond::AL:
+        case IR::Cond::NV: code.mov(else_, then_op); break;
+        default: ASSERT_MSG(false, "Invalid cond {}", static_cast<size_t>(cond));
+        }
+    };
 
-    switch (cond) {
-    case IR::Cond::EQ:
-        code.cmovz(else_, then_);
-        break;
-    case IR::Cond::NE:
-        code.cmovnz(else_, then_);
-        break;
-    case IR::Cond::CS:
-        code.cmovc(else_, then_);
-        break;
-    case IR::Cond::CC:
-        code.cmovnc(else_, then_);
-        break;
-    case IR::Cond::MI:
-        code.cmovs(else_, then_);
-        break;
-    case IR::Cond::PL:
-        code.cmovns(else_, then_);
-        break;
-    case IR::Cond::VS:
-        code.cmovo(else_, then_);
-        break;
-    case IR::Cond::VC:
-        code.cmovno(else_, then_);
-        break;
-    case IR::Cond::HI:
-        code.cmova(else_, then_);
-        break;
-    case IR::Cond::LS:
-        code.cmovna(else_, then_);
-        break;
-    case IR::Cond::GE:
-        code.cmovge(else_, then_);
-        break;
-    case IR::Cond::LT:
-        code.cmovl(else_, then_);
-        break;
-    case IR::Cond::GT:
-        code.cmovg(else_, then_);
-        break;
-    case IR::Cond::LE:
-        code.cmovle(else_, then_);
-        break;
-    case IR::Cond::AL:
-    case IR::Cond::NV:
-        code.mov(else_, then_);
-        break;
-    default:
-        ASSERT_MSG(false, "Invalid cond {}", static_cast<size_t>(cond));
+    if (dop1.kind == EmitContext::DirectOpKind::Pinned) {
+        emit_cmov_with(dop1.pinned_reg.changeBit(bitsize));
+    } else if (dop1.kind == EmitContext::DirectOpKind::GuestMem) {
+        const Xbyak::Address mem = (bitsize == 32) ? dword[r15 + dop1.guest_r15_off] : qword[r15 + dop1.guest_r15_off];
+        emit_cmov_with(mem);
+    } else {
+        const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
+        emit_cmov_with(then_);
     }
 
     ctx.reg_alloc.DefineValue(inst, else_);
@@ -1263,9 +1243,14 @@ void EmitX64::EmitSub64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitMul32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dop1 = ctx.GetDirectOps(inst).op1;
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
-    if (args[1].IsImmediate()) {
+    if (dop1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.imul(result, dop1.pinned_reg.cvt32());
+    } else if (dop1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.imul(result, dword[r15 + dop1.guest_r15_off]);
+    } else if (args[1].IsImmediate()) {
         code.imul(result, result, args[1].GetImmediateU32());
     } else {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
@@ -1278,11 +1263,17 @@ void EmitX64::EmitMul32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitMul64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dop1 = ctx.GetDirectOps(inst).op1;
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-
-    code.imul(result, *op_arg);
+    if (dop1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.imul(result, dop1.pinned_reg);
+    } else if (dop1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.imul(result, qword[r15 + dop1.guest_r15_off]);
+    } else {
+        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
+        code.imul(result, *op_arg);
+    }
 
     ctx.reg_alloc.DefineValue(inst, result);
 }

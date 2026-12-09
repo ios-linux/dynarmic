@@ -341,6 +341,7 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
     struct PinnedGetInfo {
         int slot;
         u32 ver;
+        bool is32 = false;
     };
     std::array<u32, 4> pinned_ver{0, 0, 0, 0};
     tsl::robin_map<IR::Inst*, PinnedGetInfo> get_info;
@@ -351,13 +352,19 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
         switch (inst->GetOpcode()) {
         case IR::Opcode::A64GetSP:
             if (const int slot = pinned_slot_of(31); slot >= 0) {
-                get_info.emplace(inst, PinnedGetInfo{slot, pinned_ver[slot]});
+                get_info.emplace(inst, PinnedGetInfo{slot, pinned_ver[slot], false});
                 get_list.push_back(inst);
             }
             break;
         case IR::Opcode::A64GetX:
             if (const int slot = pinned_slot_of(static_cast<int>(inst->GetArg(0).GetA64RegRef())); slot >= 0) {
-                get_info.emplace(inst, PinnedGetInfo{slot, pinned_ver[slot]});
+                get_info.emplace(inst, PinnedGetInfo{slot, pinned_ver[slot], false});
+                get_list.push_back(inst);
+            }
+            break;
+        case IR::Opcode::A64GetW:
+            if (const int slot = pinned_slot_of(static_cast<int>(inst->GetArg(0).GetA64RegRef())); slot >= 0) {
+                get_info.emplace(inst, PinnedGetInfo{slot, pinned_ver[slot], true});
                 get_list.push_back(inst);
             }
             break;
@@ -429,7 +436,7 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
         s64 total_disp = 0;
         while (true) {
             const auto git = get_info.find(cur);
-            if (git != get_info.end() && git->second.slot == slot && git->second.ver == cur_ver) {
+            if (git != get_info.end() && !git->second.is32 && git->second.slot == slot && git->second.ver == cur_ver) {
                 return std::make_pair(val_idx, static_cast<s32>(total_disp));
             }
             const auto m = match_offset(cur);
@@ -568,10 +575,10 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
                 int base_slot = -1;
                 int idx_slot = -1;
                 if (vit != inst_ver.end()) {
-                    if (const auto gb = get_info.find(base); gb != get_info.end() && vit->second[gb->second.slot] == gb->second.ver) {
+                    if (const auto gb = get_info.find(base); gb != get_info.end() && !gb->second.is32 && vit->second[gb->second.slot] == gb->second.ver) {
                         base_slot = gb->second.slot;
                     }
-                    if (const auto gi = get_info.find(idx); gi != get_info.end() && vit->second[gi->second.slot] == gi->second.ver) {
+                    if (const auto gi = get_info.find(idx); gi != get_info.end() && !gi->second.is32 && vit->second[gi->second.slot] == gi->second.ver) {
                         idx_slot = gi->second.slot;
                     }
                 }
@@ -596,7 +603,7 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
                 }
             } else {
                 const auto git = get_info.find(cur);
-                if (git != get_info.end() && vit != inst_ver.end() && vit->second[git->second.slot] == git->second.ver) {
+                if (git != get_info.end() && !git->second.is32 && vit != inst_ver.end() && vit->second[git->second.slot] == git->second.ver) {
                     inst->SetArg(1, IR::Value{u64(0)});
                     ctx.SetMemPinnedBase(inst, pinned_host_of(git->second.slot));
                     if (total_disp != 0) {
@@ -607,9 +614,66 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
                     ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
                 }
             }
+            // Inv 174 (J2): direct pinned-value Fastmem stores (`STR X0/W0/X8/W8/SP`) — skips scratch copy.
+            const auto mop = inst->GetOpcode();
+            if ((mop == IR::Opcode::A64WriteMemory8 || mop == IR::Opcode::A64WriteMemory16 ||
+                 mop == IR::Opcode::A64WriteMemory32 || mop == IR::Opcode::A64WriteMemory64) &&
+                !IsOrdered(inst->GetArg(3).GetAccType()) && !inst->GetArg(2).IsImmediate()) {
+                IR::Inst* val = inst->GetArg(2).GetInst();
+                const auto gval = get_info.find(val);
+                if (gval != get_info.end() && vit != inst_ver.end() && vit->second[gval->second.slot] == gval->second.ver &&
+                    (!gval->second.is32 || mop != IR::Opcode::A64WriteMemory64)) {
+                    ctx.SetMemPinnedValue(inst, pinned_host_of(gval->second.slot));
+                    if (mop == IR::Opcode::A64WriteMemory8) inst->SetArg(2, IR::Value{u8(0)});
+                    else if (mop == IR::Opcode::A64WriteMemory16) inst->SetArg(2, IR::Value{u16(0)});
+                    else if (mop == IR::Opcode::A64WriteMemory32) inst->SetArg(2, IR::Value{u32(0)});
+                    else inst->SetArg(2, IR::Value{u64(0)});
+                }
+            }
         } else if (const auto ps = try_resolve_pinned_set(inst); ps.has_value()) {
             inst->SetArg(ps->first, IR::Value{u64(0)});
             ctx.SetPinnedAddImm(inst, ps->second);
+        }
+    }
+
+    // Pass 2a (Inv 174 J2): fuse single-use unordered Fastmem load directly into immediately following
+    // pinned A64SetX/A64SetW/A64SetSP (eliminates scratch GPR + extra mov; 100% fault-safe via read_fallbacks).
+    if (fastmem_ok) {
+        for (auto iter = block.begin(); iter != block.end(); ++iter) {
+            IR::Inst* load = &*iter;
+            const auto lop = load->GetOpcode();
+            if (lop != IR::Opcode::A64ReadMemory8 && lop != IR::Opcode::A64ReadMemory16 &&
+                lop != IR::Opcode::A64ReadMemory32 && lop != IR::Opcode::A64ReadMemory64) {
+                continue;
+            }
+            if (load->UseCount() != 1 || IsOrdered(load->GetArg(2).GetAccType()) || !ShouldFastmem(ctx, load).has_value()) {
+                continue;
+            }
+            auto next_iter = std::next(iter);
+            if (next_iter == block.end()) {
+                continue;
+            }
+            IR::Inst* next = &*next_iter;
+            const auto nop = next->GetOpcode();
+            int slot = -1;
+            size_t val_idx = 0;
+            bool is_set_w = false;
+            if (nop == IR::Opcode::A64SetX) {
+                slot = pinned_slot_of(static_cast<int>(next->GetArg(0).GetA64RegRef()));
+                val_idx = 1;
+            } else if (nop == IR::Opcode::A64SetW && lop != IR::Opcode::A64ReadMemory64) {
+                slot = pinned_slot_of(static_cast<int>(next->GetArg(0).GetA64RegRef()));
+                val_idx = 1;
+                is_set_w = true;
+            } else if (nop == IR::Opcode::A64SetSP && lop == IR::Opcode::A64ReadMemory64) {
+                slot = pinned_slot_of(31);
+                val_idx = 0;
+            }
+            if (slot >= 0 && !next->GetArg(val_idx).IsImmediate() && next->GetArg(val_idx).GetInst() == load) {
+                ctx.SetMemPinnedDst(load, pinned_host_of(slot));
+                ctx.SetNoopSet(next);
+                next->SetArg(val_idx, is_set_w ? IR::Value{u32(0)} : IR::Value{u64(0)});
+            }
         }
     }
 
@@ -885,11 +949,16 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
             case IR::Opcode::Or32:
             case IR::Opcode::Or64:
             case IR::Opcode::Eor32:
-            case IR::Opcode::Eor64: {
-                const bool is32 = op == IR::Opcode::And32 || op == IR::Opcode::Or32 || op == IR::Opcode::Eor32;
+            case IR::Opcode::Eor64:
+            case IR::Opcode::Mul32:
+            case IR::Opcode::Mul64:
+            case IR::Opcode::ConditionalSelect32:
+            case IR::Opcode::ConditionalSelect64: {
+                const bool is32 = op == IR::Opcode::And32 || op == IR::Opcode::Or32 || op == IR::Opcode::Eor32 ||
+                                  op == IR::Opcode::Mul32 || op == IR::Opcode::ConditionalSelect32;
                 const auto dop1 = try_direct(inst->GetArg(1), is32, true);
                 if (dop1.kind != EmitContext::DirectOpKind::None) {
-                    inst->SetArg(1, IR::Value{u64(0)});
+                    inst->SetArg(1, is32 ? IR::Value{u32(0)} : IR::Value{u64(0)});
                     ctx.SetDirectOps(inst, {{}, dop1});
                 }
                 break;
@@ -5565,7 +5634,41 @@ void A64EmitX64::EmitA64GetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
     code.CallFunction(GetFPSRImpl);
 }
 
+static bool IsKnownZeroExtended32(const IR::Inst* inst) {
+    if (!inst) {
+        return false;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::A64GetW:
+    case IR::Opcode::A64ReadMemory8:
+    case IR::Opcode::A64ReadMemory16:
+    case IR::Opcode::A64ReadMemory32:
+    case IR::Opcode::Add32:
+    case IR::Opcode::Sub32:
+    case IR::Opcode::Mul32:
+    case IR::Opcode::And32:
+    case IR::Opcode::Or32:
+    case IR::Opcode::Eor32:
+    case IR::Opcode::AndNot32:
+    case IR::Opcode::LogicalShiftLeft32:
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::ArithmeticShiftRight32:
+    case IR::Opcode::RotateRight32:
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::SignExtendByteToWord:
+    case IR::Opcode::SignExtendHalfToWord:
+    case IR::Opcode::ConditionalSelect32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.IsNoopSet(inst)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
     const auto dop = ctx.GetDirectOps(inst).op0;
@@ -5584,8 +5687,11 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     const auto addr = qword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)];
     if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
+    } else if (!args[1].IsImmediate() && IsKnownZeroExtended32(inst->GetArg(1).GetInst())) {
+        // Inv 174 (J2): 32-bit x64 producers already zero-extend bits [63:32]; avoid UseScratchGpr copy + mov r32, r32.
+        const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(args[1]);
+        code.mov(addr, to_store);
     } else {
-        // TODO: zext tracking, xmm variant
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(args[1]);
         code.mov(to_store.cvt32(), to_store.cvt32());
         code.mov(addr, to_store);
@@ -5593,6 +5699,9 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.IsNoopSet(inst)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
     const auto dop = ctx.GetDirectOps(inst).op0;
@@ -5666,6 +5775,9 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.IsNoopSet(inst)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const auto dop = ctx.GetDirectOps(inst).op0;
     if (const auto p = PinnedHost(31)) {
@@ -6220,8 +6332,10 @@ void A64EmitX64::EmitStaticLocationDescriptor(IR::LocationDescriptor location, c
     if (pc != rbx) {
         code.mov(rbx, pc);
     }
-    code.shl(rbx, 8);
-    code.shr(rbx, 8);
+    if (!conf.canonical_user_pc) {
+        code.shl(rbx, 8);
+        code.shr(rbx, 8);
+    }
     if (hi) {
         code.mov(rcx, hi);
         code.or_(rbx, rcx);

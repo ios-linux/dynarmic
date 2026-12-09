@@ -91,6 +91,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
     const auto pinned_base = ctx.GetMemPinnedBase(inst);
     const auto mem_sib = ctx.GetMemSib(inst);
+    const auto pinned_dst = ctx.GetMemPinnedDst(inst);
     const Xbyak::Reg64 vaddr = pinned_base ? *pinned_base : ctx.reg_alloc.UseGpr(args[1]);
     const std::optional<Xbyak::Reg64> sib_idx = [&]() -> std::optional<Xbyak::Reg64> {
         if (!mem_sib) {
@@ -104,7 +105,9 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         }
         return std::nullopt;
     }();
-    const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
+    const int value_idx = pinned_dst
+                            ? pinned_dst->getIdx()
+                            : (bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx());
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
@@ -169,10 +172,12 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         code.L(*end);
     }
 
-    if constexpr (bitsize == 128) {
-        ctx.reg_alloc.DefineValue(inst, Xbyak::Xmm{value_idx});
-    } else {
-        ctx.reg_alloc.DefineValue(inst, Xbyak::Reg64{value_idx});
+    if (!pinned_dst) {
+        if constexpr (bitsize == 128) {
+            ctx.reg_alloc.DefineValue(inst, Xbyak::Xmm{value_idx});
+        } else {
+            ctx.reg_alloc.DefineValue(inst, Xbyak::Reg64{value_idx});
+        }
     }
 }
 
@@ -211,6 +216,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
 
     const auto pinned_base = ctx.GetMemPinnedBase(inst);
     const auto mem_sib = ctx.GetMemSib(inst);
+    const auto pinned_val = ctx.GetMemPinnedValue(inst);
     const Xbyak::Reg64 vaddr = pinned_base ? *pinned_base : ctx.reg_alloc.UseGpr(args[1]);
     const std::optional<Xbyak::Reg64> sib_idx = [&]() -> std::optional<Xbyak::Reg64> {
         if (!mem_sib) {
@@ -224,9 +230,50 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         }
         return std::nullopt;
     }();
-    const int value_idx = bitsize == 128
-                            ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
-                            : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
+
+    // x86Sim Inv 174 (J2): 1-instruction `mov [addr], 0` for unordered immediate-zero stores (`STR XZR/WZR`).
+    if constexpr (kFastmemDispOffset != 0 && bitsize != 128) {
+        if (fastmem_marker && !ordered && !pinned_val && args[2].IsImmediate() && args[2].GetImmediateU64() == 0 &&
+            FastmemUnchecked(conf) && !ctx.checked_memory && !conf.check_halt_on_memory_access) {
+            SharedLabel abort = GenSharedLabel();
+            bool require_abort_handling = false;
+            auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+            if (!require_abort_handling) {
+                if (sib_idx) {
+                    dest_ptr = mem_sib->scale == 1 ? (dest_ptr + *sib_idx) : (dest_ptr + (*sib_idx) * static_cast<int>(mem_sib->scale));
+                }
+                if (const s32 disp = ctx.GetMemDisp(inst); disp != 0) {
+                    dest_ptr = disp > 0 ? dest_ptr + static_cast<size_t>(disp) : dest_ptr - static_cast<size_t>(-static_cast<s64>(disp));
+                }
+                const void* location = code.getCurr();
+                if constexpr (bitsize == 8) {
+                    code.mov(code.byte[dest_ptr], u8(0));
+                } else if constexpr (bitsize == 16) {
+                    code.mov(word[dest_ptr], u16(0));
+                } else if constexpr (bitsize == 32) {
+                    code.mov(dword[dest_ptr], u32(0));
+                } else if constexpr (bitsize == 64) {
+                    code.mov(qword[dest_ptr], u32(0));
+                }
+                const auto wrapped_fn = write_fallbacks[std::make_tuple(false, bitsize, vaddr.getIdx(), 4)];
+                const u64 loc = mcl::bit_cast<u64>(location);
+                fastmem_patch_info.emplace(loc, FastmemPatchInfo{
+                    mcl::bit_cast<u64>(code.getCurr()),
+                    mcl::bit_cast<u64>(wrapped_fn),
+                });
+                if (conf.recompile_on_fastmem_failure) {
+                    fastmem_recompile_markers.emplace(loc, *fastmem_marker);
+                }
+                return;
+            }
+        }
+    }
+
+    const int value_idx = pinned_val
+                            ? pinned_val->getIdx()
+                            : (bitsize == 128
+                                   ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
+                                   : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx()));
 
     const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
