@@ -79,6 +79,9 @@ struct EmitContext {
     tsl::robin_map<const IR::Inst*, s32> mem_disps;
     tsl::robin_map<const IR::Inst*, Xbyak::Reg64> mem_pinned_bases;
     tsl::robin_map<const IR::Inst*, MemSib> mem_sibs;
+    tsl::robin_map<const IR::Inst*, Xbyak::Reg64> mem_pinned_values;
+    tsl::robin_map<const IR::Inst*, Xbyak::Reg64> mem_pinned_dsts;
+    tsl::robin_set<const IR::Inst*> noop_sets;
     tsl::robin_map<const IR::Inst*, s32> pinned_add_imms;
     s32 GetMemDisp(const IR::Inst* inst) const {
         if (mem_disps.empty()) {
@@ -109,6 +112,32 @@ struct EmitContext {
     }
     void SetMemSib(const IR::Inst* inst, MemSib sib) {
         mem_sibs.insert_or_assign(inst, sib);
+    }
+    std::optional<Xbyak::Reg64> GetMemPinnedValue(const IR::Inst* inst) const {
+        if (mem_pinned_values.empty()) {
+            return std::nullopt;
+        }
+        const auto it = mem_pinned_values.find(inst);
+        return it != mem_pinned_values.end() ? std::optional<Xbyak::Reg64>{it->second} : std::nullopt;
+    }
+    void SetMemPinnedValue(const IR::Inst* inst, Xbyak::Reg64 reg) {
+        mem_pinned_values.insert_or_assign(inst, reg);
+    }
+    std::optional<Xbyak::Reg64> GetMemPinnedDst(const IR::Inst* inst) const {
+        if (mem_pinned_dsts.empty()) {
+            return std::nullopt;
+        }
+        const auto it = mem_pinned_dsts.find(inst);
+        return it != mem_pinned_dsts.end() ? std::optional<Xbyak::Reg64>{it->second} : std::nullopt;
+    }
+    void SetMemPinnedDst(const IR::Inst* inst, Xbyak::Reg64 reg) {
+        mem_pinned_dsts.insert_or_assign(inst, reg);
+    }
+    bool IsNoopSet(const IR::Inst* inst) const {
+        return !noop_sets.empty() && noop_sets.count(inst) > 0;
+    }
+    void SetNoopSet(const IR::Inst* inst) {
+        noop_sets.insert(inst);
     }
     std::optional<s32> GetPinnedAddImm(const IR::Inst* inst) const {
         if (pinned_add_imms.empty()) {

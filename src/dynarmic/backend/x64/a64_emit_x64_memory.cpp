@@ -219,6 +219,29 @@ void A64EmitX64::GenFastmemFallbacks() {
                 PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
 
                 if (value_idx == 4 || value_idx == 15) {
+                    // x86Sim Inv 174 (J2): reuse sentinel value_idx == 4 (RSP, never a value reg) for
+                    // unordered immediate-zero store (`STR XZR/WZR`) fallbacks (100% AOT-persistable).
+                    if (!ordered && value_idx == 4) {
+                        for (const auto& [bitsize, callback] : write_callbacks) {
+                            code.align();
+                            const auto write0_fn = code.getCurr<void (*)()>();
+                            write_fallbacks[std::make_tuple(false, bitsize, vaddr_idx, 4)] = write0_fn;
+                            fallback_vaddr_idx.emplace(mcl::bit_cast<u64>(write0_fn), static_cast<s8>(vaddr_idx));
+                            ABI_PushCallerSaveRegistersAndAdjustStack(code);
+                            if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                                code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                            }
+                            code.add(code.ABI_PARAM2, qword[r15 + JSO(fastmem_disp)]);
+                            code.mov(qword[r15 + JSO(fastmem_disp)], 0);
+                            code.xor_(code.ABI_PARAM3.cvt32(), code.ABI_PARAM3.cvt32());
+                            EmitPinnedStore();
+                            callback.EmitCall(code);
+                            EmitPinnedLoad();
+                            ABI_PopCallerSaveRegistersAndAdjustStack(code);
+                            code.ret();
+                            PerfMapRegister(write0_fn, code.getCurr(), fmt::format("a64_write_zero_fallback_{}", bitsize));
+                        }
+                    }
                     continue;
                 }
 
