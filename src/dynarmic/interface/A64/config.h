@@ -400,6 +400,8 @@ struct UserConfig {
         PlatformMemset = 29,
         PlatformStrlen = 30,
         DyldProgSdkAtLeast = 31,
+        ObjcLoadWeakRetained = 32,
+        ObjcGetAssociatedObject = 33,
     };
     struct InlineHookEntry {
         std::uint64_t entry_pc = 0;

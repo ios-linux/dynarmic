@@ -124,11 +124,12 @@ struct A64JitState {
     std::uint64_t objc_imp_gen = 0;
     alignas(16) std::array<std::uint64_t, ObjcImpCacheSize * 2> objc_imp_cache{};
 
-    // x86Sim Inv 165: per-thread L1D-resident 256-entry (16 KiB) monomorphic call-site IC for
-    // direct BL _objc_msgSend sites. Each call site gets its own x86-64 indirect `jmp` (private BTB
-    // entry) and validates cls, *(cls+0x10) cache_word, live bucket->sel, live bucket->imp, and
-    // *invalidate_gen_ptr (100% swizzle, cache-erase, and JIT-invalidation safe; zero code patching).
-    static constexpr size_t ObjcSiteICSize = 256;  // MUST be a power of 2.
+    // x86Sim Inv 165/167: per-thread L1D-resident 512-entry (32 KiB) monomorphic call-site IC for
+    // direct BL _objc_msgSend / _objc_msgSendSuper2 sites. Each call site gets its own x86-64
+    // indirect `jmp` (private BTB entry) and validates cls, *(cls+0x10) cache_word, live
+    // bucket->sel, live bucket->imp, and *invalidate_gen_ptr (100% swizzle, cache-erase, and
+    // JIT-invalidation safe; zero code patching).
+    static constexpr size_t ObjcSiteICSize = 512;  // MUST be a power of 2.
     struct alignas(64) ObjcSiteICEntry {
         std::uint64_t cls = 0;         // [0]  *(obj & kTbi) & kIsaMask (non-zero when valid)
         std::uint64_t cache_word = 0;  // [8]  *(cls + 0x10) (buckets_ptr | (mask << 48))
