@@ -346,7 +346,9 @@ protected:
     // x86Sim: a side exit's taken path (EmitA64SideExitIf/IfBit)
     void EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target);
     void EmitObjcCallSiteIC(IR::LocationDescriptor initial_location, bool is_super2);
-    bool side_exit_zf_is_bit = false;  // the IsZero emitted right before left ZF = the side exit's bit
+    EmitContext::CheckBitFlag side_exit_bit_flag = EmitContext::CheckBitFlag::None;
+    bool set_pc_feeds_terminal = false;
+    bool host_rbx_holds_pc = false;
     void EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::ReturnToDispatch terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
