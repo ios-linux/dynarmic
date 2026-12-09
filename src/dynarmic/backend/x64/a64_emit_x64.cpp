@@ -2335,6 +2335,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             };
             const auto mfp = mcl::bit_cast<MemberFunctionPointer>(&A64::UserCallbacks::CallSVC);
             ASSERT((mfp.ptr & 1) && mfp.adj == 0);
+            code.mov(rax, entry_pc + 4);
+            code.mov(qword[r15 + JSO(pc)], rax);
             EmitPinnedStore();
             EmitMovAbs64(code.ABI_PARAM1, reinterpret_cast<u64>(conf.callbacks), RelocKind::CallbackThis);
             code.mov(code.ABI_PARAM2.cvt32(), static_cast<u32>(match.slow_pc));
@@ -4712,7 +4714,7 @@ void A64EmitX64::EmitObjcCallSiteIC(IR::LocationDescriptor initial_location) {
     constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
     Xbyak::Label ic_miss;
 
-    code.mov(rax, qword[r15 + JSO(reg) + 0 * sizeof(u64)]);  // x0 = obj
+    LoadGuestX(rax, 0);                                      // x0 = obj (respects pinned_regs!)
     code.test(rax, rax);
     code.jle(ic_miss, Near);                                 // nil or tagged -> shared stub
     code.and_(rax, qword[r15 + JSO(const_tbi_mask)]);
@@ -4725,7 +4727,7 @@ void A64EmitX64::EmitObjcCallSiteIC(IR::LocationDescriptor initial_location) {
     code.cmp(rax, qword[r15 + ic_off + offsetof(A64JitState::ObjcSiteICEntry, cache_word)]);
     code.jne(ic_miss, Near);                                 // buckets moved/reallocated
     code.mov(r8, qword[r15 + ic_off + offsetof(A64JitState::ObjcSiteICEntry, bucket_ptr)]);
-    code.mov(rcx, qword[r15 + JSO(reg) + 1 * sizeof(u64)]);  // x1 = sel
+    LoadGuestX(rcx, 1);                                      // x1 = sel (respects pinned_regs!)
     code.cmp(rcx, qword[r8 + 8]);                            // live bucket->sel == sel (catches eraseNolock!)
     code.jne(ic_miss, Near);
     code.mov(rax, qword[r8]);                                // live bucket->imp
