@@ -384,6 +384,10 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
                 v++;
             }
             break;
+        case IR::Opcode::IsZero32:
+        case IR::Opcode::IsZero64:
+            inst_ver.emplace(inst, pinned_ver);
+            break;
         default:
             if (is_foldable_mem(inst)) {
                 inst_ver.emplace(inst, pinned_ver);
@@ -501,6 +505,67 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
         }
     }
 
+    // Pass 2b (Inv 171 F1-P0-1): fuse single-use IsZero + A64SetCheckBit/A64SideExitIfBit
+    // directly to ZF-only test/cmp (eliminating sete + movzx + dead [rsp+check_bit] stack write).
+    {
+        const bool term_is_check_bit = std::holds_alternative<IR::Term::CheckBit>(block.GetTerminal())
+            && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output;
+        IR::Inst* prev = nullptr;
+        for (auto iter = block.begin(); iter != block.end(); ++iter) {
+            IR::Inst* inst = &*iter;
+            const auto op = inst->GetOpcode();
+            if ((op == IR::Opcode::IsZero32 || op == IR::Opcode::IsZero64) && inst->UseCount() == 1) {
+                auto next_it = std::next(iter);
+                if (next_it != block.end()) {
+                    IR::Inst* next = &*next_it;
+                    const bool next_is_side_exit = next->GetOpcode() == IR::Opcode::A64SideExitIfBit
+                        && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
+                    const bool next_is_last_check_bit = term_is_check_bit
+                        && next->GetOpcode() == IR::Opcode::A64SetCheckBit
+                        && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst
+                        && std::next(next_it) == block.end();
+                    if (next_is_side_exit || next_is_last_check_bit) {
+                        ctx.SetCheckBitZfOnly(next);
+                        next->SetArg(0, IR::Value{u64(0)});
+                        EmitContext::IsZeroOpt opt{};
+                        opt.kind = EmitContext::IsZeroKind::FlagsOnly;
+                        const auto in = inst->GetArg(0);
+                        if (!in.IsImmediate()) {
+                            IR::Inst* src = in.GetInst();
+                            const auto git = get_info.find(src);
+                            const auto vit = inst_ver.find(inst);
+                            if (git != get_info.end() && vit != inst_ver.end() && vit->second[git->second.slot] == git->second.ver) {
+                                opt.kind = EmitContext::IsZeroKind::DirectPinned;
+                                opt.pinned_reg = pinned_host_of(git->second.slot);
+                                inst->SetArg(0, IR::Value{u64(0)});
+                            } else if (src == prev && src->UseCount() == 1) {
+                                if (op == IR::Opcode::IsZero64 && src->GetOpcode() == IR::Opcode::A64GetX) {
+                                    const int g = static_cast<int>(src->GetArg(0).GetA64RegRef());
+                                    if (pinned_slot_of(g) < 0) {
+                                        opt.kind = EmitContext::IsZeroKind::DirectGuestReg;
+                                        opt.guest_r15_off = JSO(reg) + static_cast<std::ptrdiff_t>(sizeof(u64) * static_cast<size_t>(g));
+                                        inst->SetArg(0, IR::Value{u64(0)});
+                                        ctx.EraseInstruction(src);
+                                    }
+                                } else if (op == IR::Opcode::IsZero32 && src->GetOpcode() == IR::Opcode::A64GetW) {
+                                    const int g = static_cast<int>(src->GetArg(0).GetA64RegRef());
+                                    if (pinned_slot_of(g) < 0) {
+                                        opt.kind = EmitContext::IsZeroKind::DirectGuestReg;
+                                        opt.guest_r15_off = JSO(reg) + static_cast<std::ptrdiff_t>(sizeof(u64) * static_cast<size_t>(g));
+                                        inst->SetArg(0, IR::Value{u64(0)});
+                                        ctx.EraseInstruction(src);
+                                    }
+                                }
+                            }
+                        }
+                        ctx.SetIsZeroOpt(inst, opt);
+                    }
+                }
+            }
+            prev = inst;
+        }
+    }
+
     // Pass 3: erase dead folded Add64/Sub64 chains, then dead pinned A64GetSP/A64GetX reads.
     for (IR::Inst* inst : erase_order) {
         if (!inst->HasUses()) {
@@ -607,17 +672,32 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
             flags_after = nz->GetOpcode() == IR::Opcode::GetNZCVFromOp && nz == prev_inst && !nz->GetArg(0).IsImmediate() &&
                           nz->GetArg(0).GetInst() == prev_prev_inst;
         }
-        // x86Sim: a side exit right after the SetNZCV of Perf 21 branches on the host flags, as a terminal does
-        host_flags_hold_nzcv = host_flags_hold_nzcv && inst->GetOpcode() == IR::Opcode::A64SideExitIf;
-        // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit
-        const bool zf_after = inst->GetOpcode() == IR::Opcode::A64SetCheckBit && !inst->GetArg(0).IsImmediate() &&
-                              inst->GetArg(0).GetInst() == prev_inst &&
-                              (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
+        // x86Sim Perf 21 + Inv 171 (F1-P0-1): side exits and ConditionalSelect32/64 after
+        // SetNZCV(GetNZCVFromOp) can reuse live host RFLAGS directly without mov+sahf.
+        // Guest reg reads (GetX/W/SP) and non-immediate writes (SetX/W) emit only mov/lea/movq
+        // and never modify RFLAGS, so CMP; CSEL; (CSEL/B.cond) keeps live RFLAGS across them.
+        const auto op = inst->GetOpcode();
+        const bool is_csel = op == IR::Opcode::ConditionalSelect32 ||
+                             op == IR::Opcode::ConditionalSelect64;
+        const bool preserves_flags = is_csel ||
+                                     op == IR::Opcode::A64GetX ||
+                                     op == IR::Opcode::A64GetW ||
+                                     op == IR::Opcode::A64GetSP ||
+                                     ((op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetW) &&
+                                      !inst->GetArg(1).IsImmediate());
+        const bool is_side_exit_if = op == IR::Opcode::A64SideExitIf;
+        host_flags_hold_nzcv = host_flags_hold_nzcv && (is_side_exit_if || preserves_flags);
+        // x86Sim Perf 22 + Inv 171: SetCheckBit(IsZero(x)) right after IsZero: its test/cmp left ZF = the bit
+        const bool zf_after = (ctx.IsCheckBitZfOnly(inst) && inst->GetOpcode() == IR::Opcode::A64SetCheckBit) ||
+                              (inst->GetOpcode() == IR::Opcode::A64SetCheckBit && !inst->GetArg(0).IsImmediate() &&
+                               inst->GetArg(0).GetInst() == prev_inst &&
+                               (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64));
         host_zf_is_check_bit = false;
         // x86Sim: ... and a bit side exit of the IsZero right before it: ZF is the bit
-        side_exit_zf_is_bit = inst->GetOpcode() == IR::Opcode::A64SideExitIfBit && !inst->GetArg(0).IsImmediate() &&
-                              prev_inst && inst->GetArg(0).GetInst() == prev_inst &&
-                              (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
+        side_exit_zf_is_bit = (ctx.IsCheckBitZfOnly(inst) && inst->GetOpcode() == IR::Opcode::A64SideExitIfBit) ||
+                              (inst->GetOpcode() == IR::Opcode::A64SideExitIfBit && !inst->GetArg(0).IsImmediate() &&
+                               prev_inst && inst->GetArg(0).GetInst() == prev_inst &&
+                               (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64));
 
         // Call the relevant Emit* member function.
         switch (inst->GetOpcode()) {
@@ -641,7 +721,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
 
         ctx.reg_alloc.EndOfAllocScope();
-        host_flags_hold_nzcv = flags_after;
+        if (flags_after) {
+            host_flags_hold_nzcv = true;
+        } else if (!preserves_flags) {
+            host_flags_hold_nzcv = false;
+        }
         host_zf_is_check_bit = zf_after;
         prev_prev_inst = prev_inst;
         prev_inst = inst;
@@ -662,7 +746,6 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     }
     block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
     EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
-    block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
     code.int3();
@@ -670,6 +753,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     for (auto& deferred_emit : ctx.deferred_emits) {
         deferred_emit();
     }
+    block_sets_fpcr = true;
     if (!ctx.deferred_emits.empty()) {
         code.int3();  // Load 1: the guard after deferred code only when there is some (one int3 already ends the terminal)
     }
@@ -4490,6 +4574,9 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64SetCheckBit(A64EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.IsCheckBitZfOnly(inst)) {
+        return;  // Inv 171 (F1-P0-1): ZF holds the check bit directly for EmitTerminalImpl(CheckBit)
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Reg8 to_store = ctx.reg_alloc.UseGpr(args[0]).cvt8();
     code.mov(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
@@ -4544,32 +4631,41 @@ void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::Cond cond = args[0].GetImmediateCond();
     const IR::LocationDescriptor target{args[1].GetImmediateU64()};
     ASSERT(cond != IR::Cond::AL && cond != IR::Cond::NV);
-    ctx.reg_alloc.ScratchGpr(HostLoc::RAX);  // a mov at most: the host flags (host_flags_hold_nzcv) survive
-    // EQ/NE, CS/CC, ... GT/LE: the inverse condition is the pair's other half
-    Xbyak::Label stay = EmitCond(static_cast<IR::Cond>(static_cast<int>(cond) ^ 1));
-    EmitSideExitLink(ctx, target);
-    code.L(stay);
+    if (!host_flags_hold_nzcv || cond == IR::Cond::HI || cond == IR::Cond::LS) {
+        ctx.reg_alloc.ScratchGpr(HostLoc::RAX);  // EmitCondTo loads NZCV into eax when live flags unavailable
+    }
+    // Inv 171 (F1-P0-2): emit the taken link stub out-of-line in deferred_emits so the hot
+    // fallthrough path executes straight-line with zero taken jumps over cold link code.
+    SharedLabel exit = GenSharedLabel();
+    EmitCondTo(cond, *exit);
+    ctx.deferred_emits.emplace_back([this, &ctx, exit, target] {
+        code.L(*exit);
+        EmitSideExitLink(ctx, target);
+    });
 }
 
 void A64EmitX64::EmitA64SideExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool when = args[1].GetImmediateU1();
     const IR::LocationDescriptor target{args[2].GetImmediateU64()};
-    ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
-    const Xbyak::Reg8 bit = ctx.reg_alloc.UseGpr(args[0]).cvt8();  // (movs at most: the flags survive)
-    Xbyak::Label stay;
-    // ZF = the bit when it comes from the IsZero right before (its test), else ZF = !bit
+    // ZF = the bit when it comes from the IsZero right before (its test/cmp), else ZF = !bit
     const bool zf_set_when_bit = side_exit_zf_is_bit;
-    if (!zf_set_when_bit) {
-        code.test(bit, bit);
+    if (!ctx.IsCheckBitZfOnly(inst)) {
+        const Xbyak::Reg8 bit = ctx.reg_alloc.UseGpr(args[0]).cvt8();  // (movs at most: the flags survive)
+        if (!zf_set_when_bit) {
+            code.test(bit, bit);
+        }
     }
+    SharedLabel exit = GenSharedLabel();
     if (when == zf_set_when_bit) {
-        code.jnz(stay, code.T_NEAR);  // bit == when <=> ZF == 1 here: stay when ZF == 0
+        code.jz(*exit, code.T_NEAR);   // bit == when <=> ZF == 1 here: jump to cold exit
     } else {
-        code.jz(stay, code.T_NEAR);
+        code.jnz(*exit, code.T_NEAR);  // bit == when <=> ZF == 0 here: jump to cold exit
     }
-    EmitSideExitLink(ctx, target);
-    code.L(stay);
+    ctx.deferred_emits.emplace_back([this, &ctx, exit, target] {
+        code.L(*exit);
+        EmitSideExitLink(ctx, target);
+    });
 }
 
 void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {

@@ -106,6 +106,24 @@ void EmitX64::EmitMostSignificantBit(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitIsZero32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto opt = ctx.GetIsZeroOpt(inst);
+    if (opt.kind != EmitContext::IsZeroKind::None) {
+        switch (opt.kind) {
+        case EmitContext::IsZeroKind::DirectPinned:
+            code.test(opt.pinned_reg.cvt32(), opt.pinned_reg.cvt32());
+            return;
+        case EmitContext::IsZeroKind::DirectGuestReg:
+            code.cmp(dword[r15 + opt.guest_r15_off], 0);
+            return;
+        case EmitContext::IsZeroKind::FlagsOnly: {
+            const Xbyak::Reg32 src = ctx.reg_alloc.UseGpr(args[0]).cvt32();
+            code.test(src, src);
+            return;
+        }
+        case EmitContext::IsZeroKind::None:
+            break;
+        }
+    }
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
     // TODO: Flag optimization
     code.test(result, result);
@@ -116,6 +134,24 @@ void EmitX64::EmitIsZero32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitIsZero64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto opt = ctx.GetIsZeroOpt(inst);
+    if (opt.kind != EmitContext::IsZeroKind::None) {
+        switch (opt.kind) {
+        case EmitContext::IsZeroKind::DirectPinned:
+            code.test(opt.pinned_reg, opt.pinned_reg);
+            return;
+        case EmitContext::IsZeroKind::DirectGuestReg:
+            code.cmp(qword[r15 + opt.guest_r15_off], 0);
+            return;
+        case EmitContext::IsZeroKind::FlagsOnly: {
+            const Xbyak::Reg64 src = ctx.reg_alloc.UseGpr(args[0]);
+            code.test(src, src);
+            return;
+        }
+        case EmitContext::IsZeroKind::None:
+            break;
+        }
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     // TODO: Flag optimization
     code.test(result, result);
@@ -134,21 +170,32 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
-static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned) {
+static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, bool& host_flags_hold_nzcv) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg32 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32();
+    const IR::Cond cond = args[0].GetImmediateCond();
+    // x86Sim Inv 171 (F1-P0-1): reuse live RFLAGS from preceding SetNZCV(GetNZCVFromOp) when
+    // cond matches ARM flags directly (not HI/LS) and neither operand is Imm(0) (whose LoadImmediate
+    // emits flag-clobbering xor). Saves mov eax, r12d + microcoded sahf and preserves RFLAGS.
+    const bool use_live_flags = host_flags_hold_nzcv
+        && cond != IR::Cond::HI && cond != IR::Cond::LS
+        && cond != IR::Cond::AL && cond != IR::Cond::NV
+        && !(args[1].IsImmediate() && args[1].GetImmediateU64() == 0)
+        && !(args[2].IsImmediate() && args[2].GetImmediateU64() == 0);
+    const Xbyak::Reg32 nzcv = use_live_flags ? Xbyak::Reg32{0} : ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32();
     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(args[2]).changeBit(bitsize);
 
-    if (nzcv_pinned) {
-        code.mov(nzcv, *nzcv_pinned);
-    } else {
-        code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    if (!use_live_flags) {
+        host_flags_hold_nzcv = false;
+        if (nzcv_pinned) {
+            code.mov(nzcv, *nzcv_pinned);
+        } else {
+            code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        }
+        code.LoadRequiredFlagsForCondFromRax(cond);
     }
 
-    code.LoadRequiredFlagsForCondFromRax(args[0].GetImmediateCond());
-
-    switch (args[0].GetImmediateCond()) {
+    switch (cond) {
     case IR::Cond::EQ:
         code.cmovz(else_, then_);
         break;
@@ -196,18 +243,18 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
         code.mov(else_, then_);
         break;
     default:
-        ASSERT_MSG(false, "Invalid cond {}", static_cast<size_t>(args[0].GetImmediateCond()));
+        ASSERT_MSG(false, "Invalid cond {}", static_cast<size_t>(cond));
     }
 
     ctx.reg_alloc.DefineValue(inst, else_);
 }
 
 void EmitX64::EmitConditionalSelect32(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv);
 }
 
 void EmitX64::EmitConditionalSelect64(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_hold_nzcv);
 }
 
 void EmitX64::EmitConditionalSelectNZCV(EmitContext& ctx, IR::Inst* inst) {
