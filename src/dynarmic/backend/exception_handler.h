@@ -34,10 +34,12 @@ namespace Dynarmic::Backend {
 struct FakeCall {
     u64 call_rip;
     u64 ret_rip;
-    // x86Sim Inv 169: when true, SigAction decodes the faulting x86-64 memory displacement at
-    // CTX_RIP and writes it to *(s64*)(r15 + r15_disp_offset) for GenFastmemFallbacks.
+    // x86Sim Inv 169/173: when true, SigAction decodes the faulting x86-64 memory operand at
+    // CTX_RIP and writes (effective_addr - gregs[vaddr_reg_idx]) (or raw disp if vaddr_reg_idx < 0)
+    // to *(s64*)(r15 + r15_disp_offset) for GenFastmemFallbacks.
     bool write_r15_disp = false;
     std::ptrdiff_t r15_disp_offset = 0;
+    s8 vaddr_reg_idx = -1;
 };
 #elif defined(MCL_ARCHITECTURE_ARM64)
 struct FakeCall {

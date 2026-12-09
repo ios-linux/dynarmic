@@ -157,8 +157,8 @@ void SigHandler::RemoveCodeBlock(u64 host_pc) {
 }
 
 #if defined(MCL_ARCHITECTURE_X86_64)
-// x86Sim Inv 169: decode signed memory displacement from a faulting x86-64 fastmem instruction
-// (mov/movzx/movups/xchg/lock cmpxchg/xadd [base + disp8/disp32]). Zero-overhead on the hot path.
+// x86Sim Inv 169/173: decode faulting x86-64 memory operand (including SIB [base + index*scale + disp])
+// for legacy-encoded fastmem instructions (mov/movzx/movups/xchg/lock cmpxchg/xadd). Zero hot-path cost.
 static s64 DecodeX64MemDisp(const u8* p) {
     for (int i = 0; i < 4; i++) {
         const u8 b = *p;
@@ -183,7 +183,12 @@ static s64 DecodeX64MemDisp(const u8* p) {
     const u8 mod = modrm >> 6;
     const u8 rm = modrm & 7;
     if (mod != 3 && rm == 4) {
-        p++;  // SIB
+        const u8 sib = *p++;
+        if (mod == 0 && (sib & 7) == 5) {
+            s32 d = 0;
+            std::memcpy(&d, p, sizeof(d));
+            return static_cast<s64>(d);
+        }
     }
     if (mod == 1) {
         return static_cast<s64>(static_cast<s8>(*p));
@@ -195,6 +200,84 @@ static s64 DecodeX64MemDisp(const u8* p) {
     }
     return 0;
 }
+
+#    if defined(__linux__)
+static s64 DecodeX64EffectiveAddrDelta(const u8* p, const gregset_t& gregs, s8 vaddr_reg_idx) {
+    static constexpr int kX64RegToLinuxGreg[16] = {
+        REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+        REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
+    };
+    for (int i = 0; i < 4; i++) {
+        const u8 b = *p;
+        if (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 ||
+            b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36 || b == 0x64 || b == 0x65) {
+            p++;
+        } else {
+            break;
+        }
+    }
+    const u8 rex = ((*p & 0xF0) == 0x40) ? *p++ : 0;
+    const u8 op = *p++;
+    if (op == 0x0F) {
+        const u8 op2 = *p++;
+        if (op2 == 0x38 || op2 == 0x3A) {
+            p++;
+        }
+    }
+    const u8 modrm = *p++;
+    const u8 mod = modrm >> 6;
+    const u8 rm = modrm & 7;
+    bool has_base = false;
+    bool has_index = false;
+    u8 base4 = 0;
+    u8 index4 = 0;
+    u8 scale = 0;
+    s64 disp = 0;
+    if (mod != 3 && rm == 4) {
+        const u8 sib = *p++;
+        scale = sib >> 6;
+        index4 = static_cast<u8>(((rex & 0x02) << 2) | ((sib >> 3) & 7));
+        has_index = (index4 != 4);  // RSP(4) = no index; R12(12) = valid index
+        const u8 base3 = sib & 7;
+        base4 = static_cast<u8>(((rex & 0x01) << 3) | base3);
+        if (mod == 0 && base3 == 5) {
+            has_base = false;
+            s32 d = 0;
+            std::memcpy(&d, p, sizeof(d));
+            disp = static_cast<s64>(d);
+        } else {
+            has_base = true;
+            if (mod == 1) {
+                disp = static_cast<s64>(static_cast<s8>(*p));
+            } else if (mod == 2) {
+                s32 d = 0;
+                std::memcpy(&d, p, sizeof(d));
+                disp = static_cast<s64>(d);
+            }
+        }
+    } else if (mod != 3) {
+        if (mod == 0 && rm == 5) {
+            return 0;  // RIP-relative (not emitted by fastmem)
+        }
+        has_base = true;
+        base4 = static_cast<u8>(((rex & 0x01) << 3) | rm);
+        if (mod == 1) {
+            disp = static_cast<s64>(static_cast<s8>(*p));
+        } else if (mod == 2) {
+            s32 d = 0;
+            std::memcpy(&d, p, sizeof(d));
+            disp = static_cast<s64>(d);
+        }
+    } else {
+        return 0;
+    }
+    const u64 ea = (has_base ? static_cast<u64>(gregs[kX64RegToLinuxGreg[base4]]) : 0)
+                 + (has_index ? (static_cast<u64>(gregs[kX64RegToLinuxGreg[index4]]) << scale) : 0)
+                 + static_cast<u64>(disp);
+    const u64 base_v = static_cast<u64>(gregs[kX64RegToLinuxGreg[vaddr_reg_idx]]);
+    return static_cast<s64>(ea - base_v);
+}
+#    endif
 #endif
 
 void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
@@ -241,7 +324,13 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
             FakeCall fc = iter->cb(CTX_RIP);
 
             if (fc.write_r15_disp) {
+#    if defined(__linux__)
+                const s64 disp = (fc.vaddr_reg_idx >= 0 && fc.vaddr_reg_idx < 16)
+                                     ? DecodeX64EffectiveAddrDelta(reinterpret_cast<const u8*>(CTX_RIP), mctx.gregs, fc.vaddr_reg_idx)
+                                     : DecodeX64MemDisp(reinterpret_cast<const u8*>(CTX_RIP));
+#    else
                 const s64 disp = DecodeX64MemDisp(reinterpret_cast<const u8*>(CTX_RIP));
+#    endif
                 *reinterpret_cast<s64*>(static_cast<u64>(CTX_R15) + fc.r15_disp_offset) = disp;
             }
 

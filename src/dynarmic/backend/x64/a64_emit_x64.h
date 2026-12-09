@@ -97,6 +97,7 @@ public:
         int reg = 0;
         A64::UserConfig::InlineHookKind hook_kind = A64::UserConfig::InlineHookKind::None;
         u64 slow_pc = 0;
+        u32 aux_w0 = 0;
     };
     InlineArcMatch MatchInlineArc(u64 pc) const;
     BlockDescriptor EmitInlineObjCArc(IR::LocationDescriptor descriptor, InlineArcMatch match);
@@ -251,6 +252,11 @@ protected:
     FallbackMap read_fallbacks;
     FallbackMap write_fallbacks;
     FallbackMap exclusive_write_fallbacks;
+    tsl::robin_map<u64, s8> fallback_vaddr_idx;
+    s8 GetFallbackVaddrIdx(u64 cb) const {
+        const auto it = fallback_vaddr_idx.find(cb);
+        return it != fallback_vaddr_idx.end() ? it->second : s8(-1);
+    }
     void GenFastmemFallbacks();
 
     const void* terminal_handler_pop_rsb_hint;

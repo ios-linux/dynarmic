@@ -105,6 +105,7 @@ protected:
     std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
     static constexpr std::ptrdiff_t kFastmemDispOffset = 0;
+    static constexpr s8 GetFallbackVaddrIdx(u64) { return -1; }
     FakeCall FastmemCallback(u64 rip);
 
     // Memory access helpers

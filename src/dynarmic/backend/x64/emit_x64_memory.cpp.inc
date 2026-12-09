@@ -42,6 +42,7 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
         .ret_rip = iter->resume_rip,
         .write_r15_disp = (kFastmemDispOffset != 0),
         .r15_disp_offset = kFastmemDispOffset,
+        .vaddr_reg_idx = (kFastmemDispOffset != 0) ? GetFallbackVaddrIdx(iter->callback) : s8(-1),
     };
 
     if (const auto mit = fastmem_recompile_markers.find(rip_); mit != fastmem_recompile_markers.end()) {
@@ -89,7 +90,20 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     }
 
     const auto pinned_base = ctx.GetMemPinnedBase(inst);
+    const auto mem_sib = ctx.GetMemSib(inst);
     const Xbyak::Reg64 vaddr = pinned_base ? *pinned_base : ctx.reg_alloc.UseGpr(args[1]);
+    const std::optional<Xbyak::Reg64> sib_idx = [&]() -> std::optional<Xbyak::Reg64> {
+        if (!mem_sib) {
+            return std::nullopt;
+        }
+        if (mem_sib->pinned_index) {
+            return *mem_sib->pinned_index;
+        }
+        if (mem_sib->index_in_arg0) {
+            return ctx.reg_alloc.UseGpr(args[0]);
+        }
+        return std::nullopt;
+    }();
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
@@ -101,6 +115,9 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use fastmem
         bool require_abort_handling = false;
         auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        if (sib_idx) {
+            src_ptr = mem_sib->scale == 1 ? (src_ptr + *sib_idx) : (src_ptr + (*sib_idx) * static_cast<int>(mem_sib->scale));
+        }
         if (const s32 disp = ctx.GetMemDisp(inst); disp != 0) {
             src_ptr = disp > 0 ? src_ptr + static_cast<size_t>(disp) : src_ptr - static_cast<size_t>(-static_cast<s64>(disp));
         }
@@ -193,7 +210,20 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     }
 
     const auto pinned_base = ctx.GetMemPinnedBase(inst);
+    const auto mem_sib = ctx.GetMemSib(inst);
     const Xbyak::Reg64 vaddr = pinned_base ? *pinned_base : ctx.reg_alloc.UseGpr(args[1]);
+    const std::optional<Xbyak::Reg64> sib_idx = [&]() -> std::optional<Xbyak::Reg64> {
+        if (!mem_sib) {
+            return std::nullopt;
+        }
+        if (mem_sib->pinned_index) {
+            return *mem_sib->pinned_index;
+        }
+        if (mem_sib->index_in_arg0) {
+            return ctx.reg_alloc.UseGpr(args[0]);
+        }
+        return std::nullopt;
+    }();
     const int value_idx = bitsize == 128
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
@@ -207,6 +237,9 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use fastmem
         bool require_abort_handling = false;
         auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        if (sib_idx) {
+            dest_ptr = mem_sib->scale == 1 ? (dest_ptr + *sib_idx) : (dest_ptr + (*sib_idx) * static_cast<int>(mem_sib->scale));
+        }
         if (const s32 disp = ctx.GetMemDisp(inst); disp != 0) {
             dest_ptr = disp > 0 ? dest_ptr + static_cast<size_t>(disp) : dest_ptr - static_cast<size_t>(-static_cast<s64>(disp));
         }

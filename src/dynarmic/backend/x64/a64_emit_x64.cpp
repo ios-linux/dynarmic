@@ -257,7 +257,8 @@ std::string A64EmitX64::BlockCountHistogram() {
 }
 
 void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block) {
-    const bool fastmem_ok = FastmemUnchecked(conf) && !ctx.checked_memory && !conf.check_halt_on_memory_access && exception_handler.SupportsFastmem();
+    const bool fastmem_ok = FastmemUnchecked(conf) && !ctx.checked_memory && !conf.check_halt_on_memory_access &&
+                            !conf.very_verbose_debugging_output && exception_handler.SupportsFastmem();
 
     auto pinned_slot_of = [&](int guest) -> int {
         if (guest < 0 || guest > 31) {
@@ -444,17 +445,68 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
         }
     };
 
-    // Pass 1 (reverse): find Add64/Sub64 nodes whose every consumer is a foldable memory op,
-    // a foldable pinned SetSP/SetX, or another erasable Add64/Sub64.
+    // Pass 1 (reverse): find Add64/Sub64 immediate-offset nodes AND SIB Add64(base, idx<<s) nodes
+    // whose every consumer is a foldable memory op (or pinned SetSP/SetX for immediate offsets).
+    struct SibCandidate {
+        IR::Inst* base;
+        IR::Inst* idx;
+        IR::Inst* lsl_inst;
+        u8 scale;
+    };
+    auto match_lsl = [](IR::Inst* inst) -> std::optional<std::pair<IR::Inst*, u8>> {
+        if (inst->GetOpcode() != IR::Opcode::LogicalShiftLeft64 || inst->HasAssociatedPseudoOperation()) {
+            return std::nullopt;
+        }
+        const auto a0 = inst->GetArg(0);
+        const auto a1 = inst->GetArg(1);
+        if (a0.IsImmediate() || !a1.IsImmediate()) {
+            return std::nullopt;
+        }
+        const u8 sh = a1.GetU8();
+        if (sh < 1 || sh > 3) {
+            return std::nullopt;
+        }
+        return std::make_pair(a0.GetInst(), static_cast<u8>(1u << sh));
+    };
+    auto match_sib = [&](IR::Inst* inst) -> std::optional<SibCandidate> {
+        if (!fastmem_ok || inst->GetOpcode() != IR::Opcode::Add64 || inst->HasAssociatedPseudoOperation()) {
+            return std::nullopt;
+        }
+        if (!inst->GetArg(2).IsImmediate() || inst->GetArg(2).GetU1()) {
+            return std::nullopt;
+        }
+        const auto a0 = inst->GetArg(0);
+        const auto a1 = inst->GetArg(1);
+        if (a0.IsImmediate() || a1.IsImmediate()) {
+            return std::nullopt;
+        }
+        IR::Inst* i0 = a0.GetInst();
+        IR::Inst* i1 = a1.GetInst();
+        if (const auto l1 = match_lsl(i1); l1.has_value() && i1->UseCount() == 1) {
+            return SibCandidate{i0, l1->first, i1, l1->second};
+        }
+        if (const auto l0 = match_lsl(i0); l0.has_value() && i0->UseCount() == 1) {
+            return SibCandidate{i1, l0->first, i0, l0->second};
+        }
+        return SibCandidate{i0, i1, nullptr, 1};
+    };
+
     tsl::robin_map<IR::Inst*, size_t> foldable_uses;
+    tsl::robin_map<IR::Inst*, size_t> mem_only_uses;
     tsl::robin_set<IR::Inst*> can_erase;
+    tsl::robin_map<IR::Inst*, SibCandidate> sib_candidates;
     std::vector<IR::Inst*> erase_order;
+    std::vector<IR::Inst*> sib_erase_order;
+    std::vector<IR::Inst*> lsl_erase_order;
     for (auto it = block.rbegin(); it != block.rend(); ++it) {
         IR::Inst* inst = &*it;
         if (is_foldable_mem(inst)) {
             IR::Inst* addr = inst->GetArg(1).GetInst();
             if (match_offset(addr).has_value()) {
                 foldable_uses[addr]++;
+                mem_only_uses[addr]++;
+            } else if (match_sib(addr).has_value()) {
+                mem_only_uses[addr]++;
             }
         } else if (const auto ps = try_resolve_pinned_set(inst); ps.has_value()) {
             IR::Inst* val = inst->GetArg(ps->first).GetInst();
@@ -466,14 +518,31 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
             if (fit != foldable_uses.end() && fit->second == inst->UseCount() && inst->UseCount() > 0) {
                 can_erase.insert(inst);
                 erase_order.push_back(inst);
+                const auto mit = mem_only_uses.find(inst);
+                const bool only_mem = mit != mem_only_uses.end() && mit->second == inst->UseCount();
                 if (match_offset(m->first).has_value()) {
                     foldable_uses[m->first]++;
+                    if (only_mem) {
+                        mem_only_uses[m->first]++;
+                    }
+                } else if (only_mem && match_sib(m->first).has_value()) {
+                    mem_only_uses[m->first]++;
+                }
+            }
+        } else if (const auto s = match_sib(inst); s.has_value()) {
+            const auto mit = mem_only_uses.find(inst);
+            if (mit != mem_only_uses.end() && mit->second == inst->UseCount() &&
+                inst->UseCount() >= 1 && inst->UseCount() <= 2) {
+                sib_candidates.emplace(inst, *s);
+                sib_erase_order.push_back(inst);
+                if (s->lsl_inst != nullptr) {
+                    lsl_erase_order.push_back(s->lsl_inst);
                 }
             }
         }
     }
 
-    // Pass 2 (forward): rewrite foldable memory ops (disp32 + direct pinned base) and pinned SetSP/SetX.
+    // Pass 2 (forward): rewrite foldable memory ops (SIB + disp32 + direct pinned base) and pinned SetSP/SetX.
     for (auto& inst_ref : block) {
         IR::Inst* inst = &inst_ref;
         if (is_foldable_mem(inst)) {
@@ -491,17 +560,52 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
                 cur = m->first;
                 total_disp = next_disp;
             }
-            const auto git = get_info.find(cur);
             const auto vit = inst_ver.find(inst);
-            if (git != get_info.end() && vit != inst_ver.end() && vit->second[git->second.slot] == git->second.ver) {
-                inst->SetArg(1, IR::Value{u64(0)});
-                ctx.SetMemPinnedBase(inst, pinned_host_of(git->second.slot));
+            if (const auto sit = sib_candidates.find(cur); sit != sib_candidates.end()) {
+                IR::Inst* base = sit->second.base;
+                IR::Inst* idx = sit->second.idx;
+                const u8 scale = sit->second.scale;
+                int base_slot = -1;
+                int idx_slot = -1;
+                if (vit != inst_ver.end()) {
+                    if (const auto gb = get_info.find(base); gb != get_info.end() && vit->second[gb->second.slot] == gb->second.ver) {
+                        base_slot = gb->second.slot;
+                    }
+                    if (const auto gi = get_info.find(idx); gi != get_info.end() && vit->second[gi->second.slot] == gi->second.ver) {
+                        idx_slot = gi->second.slot;
+                    }
+                }
+                if (scale == 1 && base_slot < 0 && idx_slot >= 0) {
+                    std::swap(base, idx);
+                    std::swap(base_slot, idx_slot);
+                }
+                if (base_slot >= 0) {
+                    inst->SetArg(1, IR::Value{u64(0)});
+                    ctx.SetMemPinnedBase(inst, pinned_host_of(base_slot));
+                } else {
+                    inst->SetArg(1, IR::Value{base});
+                }
+                if (idx_slot >= 0) {
+                    ctx.SetMemSib(inst, EmitContext::MemSib{pinned_host_of(idx_slot), false, scale});
+                } else {
+                    inst->SetArg(0, IR::Value{idx});
+                    ctx.SetMemSib(inst, EmitContext::MemSib{std::nullopt, true, scale});
+                }
                 if (total_disp != 0) {
                     ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
                 }
-            } else if (cur != inst->GetArg(1).GetInst()) {
-                inst->SetArg(1, IR::Value{cur});
-                ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
+            } else {
+                const auto git = get_info.find(cur);
+                if (git != get_info.end() && vit != inst_ver.end() && vit->second[git->second.slot] == git->second.ver) {
+                    inst->SetArg(1, IR::Value{u64(0)});
+                    ctx.SetMemPinnedBase(inst, pinned_host_of(git->second.slot));
+                    if (total_disp != 0) {
+                        ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
+                    }
+                } else if (cur != inst->GetArg(1).GetInst()) {
+                    inst->SetArg(1, IR::Value{cur});
+                    ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
+                }
             }
         } else if (const auto ps = try_resolve_pinned_set(inst); ps.has_value()) {
             inst->SetArg(ps->first, IR::Value{u64(0)});
@@ -586,8 +690,18 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
         }
     }
 
-    // Pass 3: erase dead folded Add64/Sub64 chains, then dead pinned A64GetSP/A64GetX reads.
+    // Pass 3: erase dead folded Add64/Sub64 chains, folded SIB Add64/LSL nodes, then dead pinned A64GetSP/A64GetX reads.
     for (IR::Inst* inst : erase_order) {
+        if (!inst->HasUses()) {
+            ctx.EraseInstruction(inst);
+        }
+    }
+    for (IR::Inst* inst : sib_erase_order) {
+        if (!inst->HasUses()) {
+            ctx.EraseInstruction(inst);
+        }
+    }
+    for (IR::Inst* inst : lsl_erase_order) {
         if (!inst->HasUses()) {
             ctx.EraseInstruction(inst);
         }
@@ -1363,7 +1477,7 @@ A64EmitX64::InlineArcMatch A64EmitX64::MatchInlineArc(u64 pc) const {
         const std::size_t n = __atomic_load_n(conf.inline_hook_count, __ATOMIC_ACQUIRE);
         for (std::size_t i = 0; i < n; i++) {
             if (conf.inline_hooks[i].entry_pc == pc) {
-                return {InlineArcKind::Hook, 0, conf.inline_hooks[i].kind, conf.inline_hooks[i].slow_pc};
+                return {InlineArcKind::Hook, 0, conf.inline_hooks[i].kind, conf.inline_hooks[i].slow_pc, conf.inline_hooks[i].aux_w0};
             }
         }
     }
@@ -1438,6 +1552,87 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
         LoadGuestX(rcx, 21);
         code.mov(qword[rax + 8], rcx);
         emit_fallback(entry_pc + 4);
+    };
+
+    // x86Sim Inv 173 (H3-1): generic verified w[0] prologue replay for fail-closed ObjC inline hooks.
+    auto emit_replay_w0_fallback = [&]() {
+        const u32 w0 = match.aux_w0;
+        if (w0 == 0 || w0 == 0xd503237fu || w0 == 0xd503245fu) {
+            // pacibsp / bti c (or pre-skipped)
+        } else if ((w0 & 0xffc003ffu) == 0xd10003ffu) {
+            // sub sp, sp, #imm12 (sh=0)
+            const u32 imm = (w0 >> 10) & 0xfffu;
+            LoadGuestX(rax, 31);
+            code.sub(rax, imm);
+            StoreGuestX(31, rax);
+        } else if ((w0 & 0xffc003e0u) == 0xa98003e0u) {
+            // stp Xt, Xt2, [sp, #simm7]! (pre-index)
+            const int rt = static_cast<int>(w0 & 31u);
+            const int rt2 = static_cast<int>((w0 >> 10) & 31u);
+            const int32_t simm7 = static_cast<int32_t>((w0 >> 15) << 25) >> 25;
+            const int32_t off = simm7 * 8;
+            LoadGuestX(rax, 31);
+            code.add(rax, off);
+            StoreGuestX(31, rax);
+            code.and_(rax, qword[r15 + JSO(const_tbi_mask)]);
+            if (rt == 31) code.xor_(ecx, ecx);
+            else LoadGuestX(rcx, rt);
+            code.mov(qword[rax], rcx);
+            if (rt2 == 31) code.xor_(edx, edx);
+            else LoadGuestX(rdx, rt2);
+            code.mov(qword[rax + 8], rdx);
+        } else if ((w0 & 0xffc003e0u) == 0xa90003e0u) {
+            // stp Xt, Xt2, [sp, #simm7] (signed offset)
+            const int rt = static_cast<int>(w0 & 31u);
+            const int rt2 = static_cast<int>((w0 >> 10) & 31u);
+            const int32_t simm7 = static_cast<int32_t>((w0 >> 15) << 25) >> 25;
+            const int32_t off = simm7 * 8;
+            LoadGuestX(rax, 31);
+            code.add(rax, off);
+            code.and_(rax, qword[r15 + JSO(const_tbi_mask)]);
+            if (rt == 31) code.xor_(ecx, ecx);
+            else LoadGuestX(rcx, rt);
+            code.mov(qword[rax], rcx);
+            if (rt2 == 31) code.xor_(edx, edx);
+            else LoadGuestX(rdx, rt2);
+            code.mov(qword[rax + 8], rdx);
+        } else if ((w0 & 0xffe0ffe0u) == 0xaa0003e0u) {
+            // mov Xd, Xm (orr Xd, xzr, Xm)
+            const int rd = static_cast<int>(w0 & 31u);
+            const int rm = static_cast<int>((w0 >> 16) & 31u);
+            if (rd != 31) {
+                if (rm == 31) code.xor_(ecx, ecx);
+                else LoadGuestX(rcx, rm);
+                StoreGuestX(rd, rcx);
+            }
+        } else if ((w0 & 0xffc00000u) == 0xf9400000u) {
+            // ldr Xt, [Xn, #uimm12*8]
+            const int rt = static_cast<int>(w0 & 31u);
+            const int rn = static_cast<int>((w0 >> 5) & 31u);
+            const u32 off = ((w0 >> 10) & 0xfffu) * 8u;
+            LoadGuestX(rax, rn);
+            code.and_(rax, qword[r15 + JSO(const_tbi_mask)]);
+            code.mov(rcx, qword[rax + off]);
+            if (rt != 31) StoreGuestX(rt, rcx);
+        } else if ((w0 & 0xfe000000u) == 0xb4000000u) {
+            // cbz / cbnz Xt, #simm19
+            const bool is_cbnz = ((w0 >> 24) & 1u) != 0;
+            const int rt = static_cast<int>(w0 & 31u);
+            const int32_t simm19 = static_cast<int32_t>((w0 >> 5) << 13) >> 13;
+            const u64 branch_pc = entry_pc + static_cast<s64>(simm19) * 4;
+            Xbyak::Label not_taken;
+            if (rt == 31) {
+                code.xor_(eax, eax);
+            } else {
+                LoadGuestX(rax, rt);
+            }
+            code.test(rax, rax);
+            if (is_cbnz) code.jz(not_taken, Near);
+            else code.jnz(not_taken, Near);
+            emit_fallback(branch_pc);
+            code.L(not_taken);
+        }
+        emit_fallback(match.slow_pc);
     };
 
     // Inv 159: inline AutoreleasePoolPage::moveTLSAutoreleaseToPool fast path.
@@ -2647,8 +2842,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             emit_fallback(match.slow_pc);
             break;
         }
-        case HK::ObjcAutorelease: {
-            perf_name = "a64_inline_objc_autorelease";
+        case HK::ObjcAutorelease:
+        case HK::ObjcRootAutorelease: {
+            const bool is_root = (match.hook_kind == HK::ObjcRootAutorelease);
+            perf_name = is_root ? "a64_inline_objc_root_autorelease" : "a64_inline_objc_autorelease";
             Xbyak::Label tls_clean, check_init, fast_ret, slow_path;
             // 1. Nil / tagged pointer: return x0 untouched BEFORE touching TLS.
             LoadGuestX(rdi, 0);
@@ -2725,7 +2922,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             emit_ret();
 
             code.L(slow_path);
-            emit_rv_prologue_fallback();
+            if (is_root) {
+                emit_replay_w0_fallback();
+            } else {
+                emit_rv_prologue_fallback();
+            }
             break;
         }
         case HK::ObjcOptClass: {
@@ -3010,6 +3211,234 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
                 code.sub(qword[r15 + JSO(sp)], u32(0x30));
             }
             emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::ObjcStoreStrong: {
+            // x86Sim Inv 173 (H3-1): inline objc_storeStrong(id *location, id obj).
+            // 1) prev == obj -> instant return; 2) retain obj inline before touching *location
+            // (fallback untouched on slow retain); 3) *location = obj; 4) release prev inline
+            // or tail-call verified conf.inline_objc_release(prev).
+            perf_name = "a64_inline_objc_store_strong";
+            Xbyak::Label retain_retry, store_now, release_retry, fast_ret, tail_release, slow_path;
+            LoadGuestX(r8, 0);          // location
+            code.test(r8, r8);
+            code.jz(slow_path, Near);
+            code.and_(r8, qword[r15 + JSO(const_tbi_mask)]);
+            code.mov(r9, qword[r8]);    // prev = *location
+            LoadGuestX(rdi, 1);         // obj
+            code.cmp(r9, rdi);
+            code.je(fast_ret, Near);
+
+            // Retain obj (rdi) if non-nil, non-tagged.
+            code.test(rdi, rdi);
+            code.jle(store_now, Near);
+            code.mov(rsi, rdi);
+            code.and_(rsi, qword[r15 + JSO(const_tbi_mask)]);
+            code.mov(rax, qword[rsi]);  // old_isa
+            code.L(retain_retry);
+            code.test(al, 1);
+            code.jz(slow_path, Near);   // !nonpointer -> fallback before writing *location
+            code.mov(rcx, rax);
+            code.and_(rcx, qword[r15 + JSO(const_arc_isa_mask)]);
+            code.jz(slow_path, Near);
+            code.mov(rdx, qword[rcx + 0x20]);
+            code.test(dl, 4);
+            code.jz(slow_path, Near);   // !FAST_HAS_DEFAULT_RR
+            code.mov(rcx, rax);
+            code.shr(rcx, 55);
+            code.jz(store_now, Near);   // immortal
+            code.mov(rdx, rax);
+            code.add(rdx, qword[r15 + JSO(const_rc_one)]);
+            code.jc(slow_path, Near);   // extra_rc overflow
+            code.lock();
+            code.cmpxchg(qword[rsi], rdx);
+            code.jne(retain_retry);
+
+            // Commit *location = obj.
+            code.L(store_now);
+            code.mov(qword[r8], rdi);
+
+            // Release prev (r9) inline if nil/tagged/immortal or extra_rc > 2; else tail-call objc_release(prev).
+            code.test(r9, r9);
+            code.jle(fast_ret, Near);
+            code.mov(rsi, r9);
+            code.and_(rsi, qword[r15 + JSO(const_tbi_mask)]);
+            code.mov(rax, qword[rsi]);
+            code.L(release_retry);
+            code.test(al, 1);
+            code.jz(tail_release, Near);
+            code.mov(rcx, rax);
+            code.and_(rcx, qword[r15 + JSO(const_arc_isa_mask)]);
+            code.jz(tail_release, Near);
+            code.mov(rdx, qword[rcx + 0x20]);
+            code.test(dl, 4);
+            code.jz(tail_release, Near);
+            code.mov(rcx, rax);
+            code.shr(rcx, 55);
+            code.jz(fast_ret, Near);    // immortal
+            code.cmp(rcx, 2);
+            code.jbe(tail_release, Near);  // sidetable underflow or dealloc
+            code.mov(rdx, rax);
+            code.sub(rdx, qword[r15 + JSO(const_rc_one)]);
+            code.lock();
+            code.cmpxchg(qword[rsi], rdx);
+            code.jne(release_retry);
+
+            code.L(fast_ret);
+            emit_ret();
+
+            code.L(tail_release);
+            ASSERT(conf.inline_objc_release != 0);
+            StoreGuestX(0, r9);
+            emit_fallback(conf.inline_objc_release);
+
+            code.L(slow_path);
+            emit_replay_w0_fallback();
+            break;
+        }
+        case HK::CacheGetImp: {
+            // x86Sim Inv 173 (H3-1): inline cache_getImp(Class cls, SEL sel).
+            perf_name = "a64_inline_cache_get_imp";
+            Xbyak::Label probe_loop, wrap_loop, hit_path, ret_zero, slow_path;
+            LoadGuestX(rdx, 0);         // cls
+            code.test(rdx, rdx);
+            code.jz(ret_zero, Near);
+            LoadGuestX(rcx, 1);         // sel
+            code.test(rcx, rcx);
+            code.jz(ret_zero, Near);
+            code.and_(rdx, qword[r15 + JSO(const_tbi_mask)]);
+            code.mov(r8, qword[rdx + 0x10]);  // cache_word
+            code.mov(r9, r8);
+            code.and_(r9, qword[r15 + JSO(const_buckets_mask)]);  // buckets
+            code.test(r9, r9);
+            code.jz(ret_zero, Near);
+            code.test(r9.cvt8(), 1);
+            code.jnz(slow_path, Near);        // preopt shared-cache table -> fail-closed
+            code.shr(r8, 48);                 // mask in r8d
+            code.mov(r10.cvt32(), ecx);
+            code.and_(r10.cvt32(), r8.cvt32());
+            code.shl(r10, 4);
+            code.add(r10, r9);                // cur
+            code.mov(r11, r10);               // first
+
+            code.L(probe_loop);
+            code.mov(rbx, qword[r10 + 8]);    // bsel
+            code.mov(rax, qword[r10]);        // stored_imp
+            code.sub(r10, 16);
+            code.cmp(rbx, rcx);
+            code.je(hit_path, Near);
+            code.test(rbx, rbx);
+            code.jz(ret_zero, Near);
+            code.cmp(r10, r9);
+            code.jae(probe_loop);
+
+            code.mov(r10, r8);
+            code.shl(r10, 4);
+            code.add(r10, r9);
+            code.L(wrap_loop);
+            code.mov(rbx, qword[r10 + 8]);
+            code.mov(rax, qword[r10]);
+            code.sub(r10, 16);
+            code.cmp(rbx, rcx);
+            code.je(hit_path, Near);
+            code.test(rbx, rbx);
+            code.jz(ret_zero, Near);
+            code.cmp(r10, r11);
+            code.ja(wrap_loop);
+
+            code.L(ret_zero);
+            code.xor_(eax, eax);
+            StoreGuestX(0, rax);
+            emit_ret();
+
+            code.L(hit_path);
+            code.xor_(rax, rdx);              // imp = stored_imp ^ cls
+            StoreGuestX(0, rax);
+            emit_ret();
+
+            code.L(slow_path);
+            emit_replay_w0_fallback();
+            break;
+        }
+        case HK::ObjcOptRespondsToSelector: {
+            // x86Sim Inv 173 (H3-1): fail-closed fast path for objc_opt_respondsToSelector(id obj, SEL sel).
+            // nil -> 0; non-tagged + FAST_HAS_DEFAULT_CORE + dynamic cache hit (imp != _objc_msgForward_impcache) -> 1;
+            // all misses / tagged / custom-core / preopt / forwarding cache hits fall back to guest untouched.
+            perf_name = "a64_inline_objc_opt_responds_to_selector";
+            Xbyak::Label probe_loop, wrap_loop, hit_path, ret_zero, slow_path;
+            LoadGuestX(rdi, 0);         // obj
+            code.test(rdi, rdi);
+            code.jz(ret_zero, Near);    // nil -> NO (0)
+            code.js(slow_path, Near);   // tagged -> guest
+            LoadGuestX(rcx, 1);         // sel
+            code.test(rcx, rcx);
+            code.jz(slow_path, Near);
+            code.mov(rsi, rdi);
+            code.and_(rsi, qword[r15 + JSO(const_tbi_mask)]);
+            code.mov(rdx, qword[rsi]);  // raw_isa
+            code.and_(rdx, qword[r15 + JSO(const_msgsend_isa_mask)]);  // cls
+            code.test(rdx, rdx);
+            code.jz(slow_path, Near);
+            code.movsx(eax, code.word[rdx + 0x1e]);
+            code.test(eax, eax);
+            code.jns(slow_path, Near);  // !FAST_HAS_DEFAULT_CORE -> guest
+            code.mov(r8, qword[rdx + 0x10]);
+            code.mov(r9, r8);
+            code.and_(r9, qword[r15 + JSO(const_buckets_mask)]);
+            code.test(r9, r9);
+            code.jz(slow_path, Near);
+            code.test(r9.cvt8(), 1);
+            code.jnz(slow_path, Near);
+            code.shr(r8, 48);
+            code.mov(r10.cvt32(), ecx);
+            code.and_(r10.cvt32(), r8.cvt32());
+            code.shl(r10, 4);
+            code.add(r10, r9);
+            code.mov(r11, r10);
+
+            code.L(probe_loop);
+            code.mov(rbx, qword[r10 + 8]);
+            code.mov(rax, qword[r10]);
+            code.sub(r10, 16);
+            code.cmp(rbx, rcx);
+            code.je(hit_path, Near);
+            code.test(rbx, rbx);
+            code.jz(slow_path, Near);
+            code.cmp(r10, r9);
+            code.jae(probe_loop);
+
+            code.mov(r10, r8);
+            code.shl(r10, 4);
+            code.add(r10, r9);
+            code.L(wrap_loop);
+            code.mov(rbx, qword[r10 + 8]);
+            code.mov(rax, qword[r10]);
+            code.sub(r10, 16);
+            code.cmp(rbx, rcx);
+            code.je(hit_path, Near);
+            code.test(rbx, rbx);
+            code.jz(slow_path, Near);
+            code.cmp(r10, r11);
+            code.ja(wrap_loop);
+            code.jmp(slow_path, Near);
+
+            code.L(hit_path);
+            ASSERT(conf.inline_objc_msg_forward_impcache != 0);
+            code.xor_(rax, rdx);        // imp = stored_imp ^ cls
+            code.mov(r11, conf.inline_objc_msg_forward_impcache);
+            code.cmp(rax, r11);
+            code.je(slow_path, Near);   // cached forwarding trampoline -> guest decides
+            code.mov(eax, 1);
+            StoreGuestX(0, rax);
+            emit_ret();
+
+            code.L(ret_zero);
+            code.xor_(eax, eax);
+            StoreGuestX(0, rax);
+            emit_ret();
+
+            code.L(slow_path);
+            emit_replay_w0_fallback();
             break;
         }
         case HK::None:

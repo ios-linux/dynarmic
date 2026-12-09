@@ -402,14 +402,21 @@ struct UserConfig {
         DyldProgSdkAtLeast = 31,
         ObjcLoadWeakRetained = 32,
         ObjcGetAssociatedObject = 33,
+        ObjcStoreStrong = 34,
+        CacheGetImp = 35,
+        ObjcRootAutorelease = 36,
+        ObjcOptRespondsToSelector = 37,
     };
     struct InlineHookEntry {
         std::uint64_t entry_pc = 0;
         std::uint64_t slow_pc = 0;
         InlineHookKind kind = InlineHookKind::None;
+        std::uint32_t aux_w0 = 0;
     };
     const InlineHookEntry* inline_hooks = nullptr;
     const std::size_t* inline_hook_count = nullptr;
+    /// x86Sim Inv 173 (H3-1): guest address of _objc_msgForward_impcache for fail-closed ObjcOptRespondsToSelector.
+    std::uint64_t inline_objc_msg_forward_impcache = 0;
     /// x86Sim Inv 165: pointer to process-global packed (u64(sdk) << 32) | base_platform for DyldProgSdkAtLeast.
     const std::uint64_t* dyld_main_sdk_ptr = nullptr;
     /// x86Sim Inv 170 (E2): optional fixed-address storage for SharedCode::invalidate_gen (in FixedData,
