@@ -24,7 +24,7 @@ bool TranslatorVisitor::SBFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, 
     }
 
     const size_t datasize = sf ? 64 : 32;
-    const auto src = X(datasize, Rn);
+    const IR::U32U64 src = X(datasize, Rn);
 
     if (S == datasize - 1) {
         X(datasize, Rd, R == 0 ? src : ir.ArithmeticShiftRight(src, ir.Imm8(R)));
@@ -78,8 +78,8 @@ bool TranslatorVisitor::BFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, R
     }
 
     const size_t datasize = sf ? 64 : 32;
-    const auto dst = X(datasize, Rd);
-    const auto src = X(datasize, Rn);
+    const IR::U32U64 dst = X(datasize, Rd);
+    const IR::U32U64 src = X(datasize, Rn);
 
     if (S >= R) {
         // BFXIL: insert src[R..S] into dst[0..S-R].
@@ -122,7 +122,7 @@ bool TranslatorVisitor::UBFM(bool sf, bool N, Imm<6> immr, Imm<6> imms, Reg Rn, 
     }
 
     const size_t datasize = sf ? 64 : 32;
-    const auto src = X(datasize, Rn);
+    const IR::U32U64 src = X(datasize, Rn);
 
     if (S == datasize - 1) {
         // LSR #R (or MOV when R == 0)
