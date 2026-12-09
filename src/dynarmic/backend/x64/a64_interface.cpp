@@ -117,7 +117,8 @@ struct Jit::SharedCode final {
             : conf(conf_)
             , block_of_code(GenRunCodeCallbacks(conf.callbacks, &LookupBlockThunk, nullptr, conf), JitStateInfo{A64JitState{}, static_cast<size_t>(A64JitState::kR15Bias)}, conf.code_cache_size, GenRCP(conf))
             , emitter(block_of_code, conf, nullptr)
-            , polyfill_options(GenPolyfillOptions(block_of_code)) {
+            , polyfill_options(GenPolyfillOptions(block_of_code))
+            , invalidate_gen(conf.external_invalidate_gen ? *conf.external_invalidate_gen : own_invalidate_gen) {
         emitter.shared_invalidate_gen = &invalidate_gen;
     }
 
@@ -131,7 +132,8 @@ struct Jit::SharedCode final {
     Jit::SharedStats stats;  // under mutex()
     // Bumped under mutex() on every shared Invalidate/Clear so a thread that translated IR
     // without the lock can detect a concurrent invalidation and discard that IR.
-    u64 invalidate_gen = 0;
+    u64 own_invalidate_gen = 0;
+    u64& invalidate_gen;
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
 };

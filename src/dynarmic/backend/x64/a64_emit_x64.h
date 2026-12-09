@@ -163,7 +163,8 @@ public:
         ObjcHitCounter = 6,
         ObjcMissCounter = 7,
         CallbackThis = 8,       // conf.callbacks
-        Count = 9,
+        ExternalInvalidateGen = 9,  // x86Sim Inv 170: fixed-delta RIP-relative invalidate_gen
+        Count = 10,
     };
     struct RelocEntry {
         u32 offset;  // byte offset from GetCodeBegin()
@@ -173,6 +174,8 @@ public:
 
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
+    /// x86Sim Inv 170 (E2): load shared invalidate_gen into dst (RIP-relative 1-load when external_invalidate_gen is in rel32 reach).
+    void EmitLoadInvalidateGen(const Xbyak::Reg64& dst);
     // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
     void EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax);
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
