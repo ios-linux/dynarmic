@@ -111,6 +111,9 @@ A64EmitX64::FastDispatchStorage::~FastDispatchStorage() {
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
     atomic_patch_sites = conf.shared_translations;
+    if (conf.external_fast_dispatch_table_ptr) {
+        *conf.external_fast_dispatch_table_ptr = fast_dispatch_table.data();
+    }
     GenMemory128Accessors();
     GenFastmemFallbacks();
     GenTerminalHandlers();
@@ -1214,7 +1217,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         code.shl(edx, 4);
 
         code.L(imp_l1_miss);
-        EmitMovAbs64(rsi, reinterpret_cast<u64>(fast_dispatch_table.data()), RelocKind::FastDispatchTable);
+        EmitLoadFastDispatchTable(rsi);
         code.mov(rcx, rbx);
         code.crc32(rcx, rsi);
         code.and_(ecx, dword[r15 + JSO(fd_mask)]);
@@ -3102,6 +3105,22 @@ void A64EmitX64::EmitLoadInvalidateGen(const Xbyak::Reg64& dst) {
     code.mov(dst, qword[dst]);
 }
 
+void A64EmitX64::EmitLoadFastDispatchTable(const Xbyak::Reg64& dst) {
+    if (conf.external_fast_dispatch_table_ptr && dst.getIdx() < 8) {
+        const s64 rel = static_cast<s64>(reinterpret_cast<u64>(conf.external_fast_dispatch_table_ptr)) -
+                        static_cast<s64>(reinterpret_cast<u64>(code.getCurr()) + 7);
+        if (rel >= std::numeric_limits<s32>::min() && rel <= std::numeric_limits<s32>::max()) {
+            // 7-byte RIP-relative load: mov r64, qword [rip + disp32]
+            code.db(0x48);
+            code.db(0x8B);
+            code.db(static_cast<u8>((dst.getIdx() << 3) | 0x05));
+            code.dd(static_cast<u32>(static_cast<s32>(rel)));
+            return;
+        }
+    }
+    EmitMovAbs64(dst, reinterpret_cast<u64>(fast_dispatch_table.data()), RelocKind::FastDispatchTable);
+}
+
 std::vector<u64> A64EmitX64::DynamicDescriptors(u64 lo, u64 hi) {
     std::unique_lock lock{shared_mutex};
     std::vector<u64> v;
@@ -4800,6 +4819,25 @@ void A64EmitX64::GenTerminalHandlers() {
         code.jmp(rax);
         PerfMapRegister(terminal_handler_fast_dispatch_hint, code.getCurr(), "a64_terminal_handler_fast_dispatch_hint");
 
+        if (conf.shared_translations) {
+            code.align();
+            blr_ic_flush_stub = code.getCurr<const void*>();
+            // Inv 173 (H2-3b): preserves rbx (target LocationDescriptor) & rcx (new invalidate_gen);
+            // clobbers rax, rdx, rsi. Updates blr_ic_gen = rcx and invalidates all 256 blr_site_ic slots.
+            code.mov(qword[r15 + JSO(blr_ic_gen)], rcx);
+            code.mov(rax, u64(0xFFFFFFFFFFFFFFFFull));
+            code.lea(rdx, ptr[r15 + JSO(blr_site_ic)]);
+            code.mov(esi, static_cast<u32>(A64JitState::BlrSiteICSize));
+            Xbyak::Label flush_loop;
+            code.L(flush_loop);
+            code.mov(qword[rdx], rax);
+            code.add(rdx, static_cast<u32>(sizeof(A64JitState::BlrSiteICEntry)));
+            code.sub(esi, 1);
+            code.jnz(flush_loop);
+            code.ret();
+            PerfMapRegister(blr_ic_flush_stub, code.getCurr(), "a64_blr_ic_flush_stub");
+        }
+
         code.align();
         fast_dispatch_table_lookup = code.getCurr<FastDispatchEntry& (*)(u64)>();
         code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(fast_dispatch_table.data()));
@@ -5778,7 +5816,39 @@ void A64EmitX64::EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc
         }
         EmitStaticLocationDescriptor(location, rbx);
     }
-    EmitMovAbs64(rsi, reinterpret_cast<u64>(fast_dispatch_table.data()), RelocKind::FastDispatchTable);
+    if (!block_sets_fpcr && !pc_in_rax && conf.shared_translations && conf.external_invalidate_gen && blr_ic_flush_stub) {
+        // Inv 173 (H2-3b): 1-entry L1D-resident monomorphic BLR/BR CallSite IC (zero code patching,
+        // 100% AOT-safe). 6-insn hit path skips crc32 + XMM cross-domain moves + 8 MiB FD L2/L3 misses.
+        const u64 caller_pc = A64::LocationDescriptor{location}.PC();
+        const u32 ic_idx = static_cast<u32>(((caller_pc >> 2) ^ (caller_pc >> 10)) & (A64JitState::BlrSiteICSize - 1));
+        const std::ptrdiff_t ic_off = JSO(blr_site_ic) + static_cast<std::ptrdiff_t>(ic_idx * sizeof(A64JitState::BlrSiteICEntry));
+        Xbyak::Label ic_flush, ic_miss;
+        EmitLoadInvalidateGen(rcx);
+        code.cmp(rcx, qword[r15 + JSO(blr_ic_gen)]);
+        code.jne(ic_flush, code.T_NEAR);
+        code.cmp(rbx, qword[r15 + ic_off]);
+        code.jne(ic_miss, code.T_NEAR);
+        code.jmp(qword[r15 + ic_off + 8]);
+
+        code.L(ic_flush);
+        code.call(blr_ic_flush_stub);
+        code.L(ic_miss);
+        EmitLoadFastDispatchTable(rsi);
+        code.mov(rdx, rbx);
+        code.crc32(rdx, rsi);
+        code.and_(edx, dword[r15 + JSO(fd_mask)]);
+        code.movdqa(xmm0, xword[rsi + rdx]);
+        code.movq(rax, xmm0);
+        code.not_(rax);
+        code.cmp(rbx, rax);
+        code.jne(terminal_handler_fast_dispatch_hint);
+        code.pextrq(rax, xmm0, 1);
+        code.mov(qword[r15 + ic_off], rbx);
+        code.mov(qword[r15 + ic_off + 8], rax);
+        code.jmp(rax);
+        return;
+    }
+    EmitLoadFastDispatchTable(rsi);
     code.mov(rdx, rbx);
     code.crc32(rdx, rsi);
     code.and_(edx, dword[r15 + JSO(fd_mask)]);
