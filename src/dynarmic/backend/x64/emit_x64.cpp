@@ -530,18 +530,18 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
     if (host_flags_hold_nzcv) {
         // x86Sim Perf 21: CF is the guest's C here (subtractions inverted it before capturing), ZF/SF/OF are Z/N/V
         switch (cond) {
-        case IR::Cond::EQ: code.jz(pass); return pass;
-        case IR::Cond::NE: code.jnz(pass); return pass;
-        case IR::Cond::CS: code.jc(pass); return pass;
-        case IR::Cond::CC: code.jnc(pass); return pass;
-        case IR::Cond::MI: code.js(pass); return pass;
-        case IR::Cond::PL: code.jns(pass); return pass;
-        case IR::Cond::VS: code.jo(pass); return pass;
-        case IR::Cond::VC: code.jno(pass); return pass;
-        case IR::Cond::GE: code.jge(pass); return pass;
-        case IR::Cond::LT: code.jl(pass); return pass;
-        case IR::Cond::GT: code.jg(pass); return pass;
-        case IR::Cond::LE: code.jle(pass); return pass;
+        case IR::Cond::EQ: code.jz(pass, code.T_NEAR); return pass;
+        case IR::Cond::NE: code.jnz(pass, code.T_NEAR); return pass;
+        case IR::Cond::CS: code.jc(pass, code.T_NEAR); return pass;
+        case IR::Cond::CC: code.jnc(pass, code.T_NEAR); return pass;
+        case IR::Cond::MI: code.js(pass, code.T_NEAR); return pass;
+        case IR::Cond::PL: code.jns(pass, code.T_NEAR); return pass;
+        case IR::Cond::VS: code.jo(pass, code.T_NEAR); return pass;
+        case IR::Cond::VC: code.jno(pass, code.T_NEAR); return pass;
+        case IR::Cond::GE: code.jge(pass, code.T_NEAR); return pass;
+        case IR::Cond::LT: code.jl(pass, code.T_NEAR); return pass;
+        case IR::Cond::GT: code.jg(pass, code.T_NEAR); return pass;
+        case IR::Cond::LE: code.jle(pass, code.T_NEAR); return pass;
         default: break;  // HI/LS (C and Z together): from the stored NZCV below
         }
     }
@@ -556,46 +556,46 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
 
     switch (cond) {
     case IR::Cond::EQ:
-        code.jz(pass);
+        code.jz(pass, code.T_NEAR);
         break;
     case IR::Cond::NE:
-        code.jnz(pass);
+        code.jnz(pass, code.T_NEAR);
         break;
     case IR::Cond::CS:
-        code.jc(pass);
+        code.jc(pass, code.T_NEAR);
         break;
     case IR::Cond::CC:
-        code.jnc(pass);
+        code.jnc(pass, code.T_NEAR);
         break;
     case IR::Cond::MI:
-        code.js(pass);
+        code.js(pass, code.T_NEAR);
         break;
     case IR::Cond::PL:
-        code.jns(pass);
+        code.jns(pass, code.T_NEAR);
         break;
     case IR::Cond::VS:
-        code.jo(pass);
+        code.jo(pass, code.T_NEAR);
         break;
     case IR::Cond::VC:
-        code.jno(pass);
+        code.jno(pass, code.T_NEAR);
         break;
     case IR::Cond::HI:
-        code.ja(pass);
+        code.ja(pass, code.T_NEAR);
         break;
     case IR::Cond::LS:
-        code.jna(pass);
+        code.jna(pass, code.T_NEAR);
         break;
     case IR::Cond::GE:
-        code.jge(pass);
+        code.jge(pass, code.T_NEAR);
         break;
     case IR::Cond::LT:
-        code.jl(pass);
+        code.jl(pass, code.T_NEAR);
         break;
     case IR::Cond::GT:
-        code.jg(pass);
+        code.jg(pass, code.T_NEAR);
         break;
     case IR::Cond::LE:
-        code.jle(pass);
+        code.jle(pass, code.T_NEAR);
         break;
     default:
         ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));

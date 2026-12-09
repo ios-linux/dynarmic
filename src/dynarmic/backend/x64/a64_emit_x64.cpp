@@ -4972,10 +4972,10 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor 
 void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     Xbyak::Label fail;
     if (host_zf_is_check_bit) {  // x86Sim Perf 22: ZF is the bit (0: fail)
-        code.jnz(fail);
+        code.jnz(fail, code.T_NEAR);
     } else {
         code.cmp(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
-        code.jz(fail);
+        code.jz(fail, code.T_NEAR);
     }
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
