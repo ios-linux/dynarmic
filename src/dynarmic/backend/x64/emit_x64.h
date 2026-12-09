@@ -69,10 +69,16 @@ struct EmitContext {
 
     std::vector<std::function<void()>> deferred_emits;
 
-    // x86Sim Inv 169/170: folded [base + disp32] displacements, direct pinned bases ([rbp/r13/r14 + disp32]),
-    // and in-place pinned arithmetic (`lea *p, [*p + s32]`) for A64EmitX64.
+    // x86Sim Inv 169/170/173: folded [base + index*scale + disp32] fastmem addressing, direct pinned bases
+    // ([rbp/r13/r14 + disp32]), and in-place pinned arithmetic (`lea *p, [*p + s32]`) for A64EmitX64.
+    struct MemSib {
+        std::optional<Xbyak::Reg64> pinned_index;
+        bool index_in_arg0 = false;
+        u8 scale = 1;
+    };
     tsl::robin_map<const IR::Inst*, s32> mem_disps;
     tsl::robin_map<const IR::Inst*, Xbyak::Reg64> mem_pinned_bases;
+    tsl::robin_map<const IR::Inst*, MemSib> mem_sibs;
     tsl::robin_map<const IR::Inst*, s32> pinned_add_imms;
     s32 GetMemDisp(const IR::Inst* inst) const {
         if (mem_disps.empty()) {
@@ -93,6 +99,16 @@ struct EmitContext {
     }
     void SetMemPinnedBase(const IR::Inst* inst, Xbyak::Reg64 reg) {
         mem_pinned_bases.insert_or_assign(inst, reg);
+    }
+    std::optional<MemSib> GetMemSib(const IR::Inst* inst) const {
+        if (mem_sibs.empty()) {
+            return std::nullopt;
+        }
+        const auto it = mem_sibs.find(inst);
+        return it != mem_sibs.end() ? std::optional<MemSib>{it->second} : std::nullopt;
+    }
+    void SetMemSib(const IR::Inst* inst, MemSib sib) {
+        mem_sibs.insert_or_assign(inst, sib);
     }
     std::optional<s32> GetPinnedAddImm(const IR::Inst* inst) const {
         if (pinned_add_imms.empty()) {

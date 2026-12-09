@@ -115,6 +115,7 @@ void A64EmitX64::GenFastmemFallbacks() {
     for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
         m->reserve(2048);
     }
+    fallback_vaddr_idx.reserve(4096);
     SCOPE_EXIT {
         for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
             m->shrink_to_fit();
@@ -148,7 +149,9 @@ void A64EmitX64::GenFastmemFallbacks() {
 
             for (int value_idx : idxes) {
                 code.align();
-                read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                const auto read128_fn = code.getCurr<void (*)()>();
+                read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = read128_fn;
+                fallback_vaddr_idx.emplace(mcl::bit_cast<u64>(read128_fn), static_cast<s8>(vaddr_idx));
                 ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
@@ -169,7 +172,9 @@ void A64EmitX64::GenFastmemFallbacks() {
                 PerfMapRegister(read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_read_fallback_128");
 
                 code.align();
-                write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                const auto write128_fn = code.getCurr<void (*)()>();
+                write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = write128_fn;
+                fallback_vaddr_idx.emplace(mcl::bit_cast<u64>(write128_fn), static_cast<s8>(vaddr_idx));
                 ABI_PushCallerSaveRegistersAndAdjustStack(code);
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
@@ -219,7 +224,9 @@ void A64EmitX64::GenFastmemFallbacks() {
 
                 for (const auto& [bitsize, callback] : read_callbacks) {
                     code.align();
-                    read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    const auto read_fn = code.getCurr<void (*)()>();
+                    read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = read_fn;
+                    fallback_vaddr_idx.emplace(mcl::bit_cast<u64>(read_fn), static_cast<s8>(vaddr_idx));
                     ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                         code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
@@ -243,7 +250,9 @@ void A64EmitX64::GenFastmemFallbacks() {
 
                 for (const auto& [bitsize, callback] : write_callbacks) {
                     code.align();
-                    write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    const auto write_fn = code.getCurr<void (*)()>();
+                    write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = write_fn;
+                    fallback_vaddr_idx.emplace(mcl::bit_cast<u64>(write_fn), static_cast<s8>(vaddr_idx));
                     ABI_PushCallerSaveRegistersAndAdjustStack(code);
                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
                         code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
