@@ -508,7 +508,7 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
     // Pass 2b (Inv 171 F1-P0-1): fuse single-use IsZero + A64SetCheckBit/A64SideExitIfBit
     // directly to ZF-only test/cmp (eliminating sete + movzx + dead [rsp+check_bit] stack write).
     {
-        const bool term_is_check_bit = std::holds_alternative<IR::Term::CheckBit>(block.GetTerminal())
+        const bool term_is_check_bit = boost::get<IR::Term::CheckBit>(&block.GetTerminal()) != nullptr
             && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output;
         IR::Inst* prev = nullptr;
         for (auto iter = block.begin(); iter != block.end(); ++iter) {
