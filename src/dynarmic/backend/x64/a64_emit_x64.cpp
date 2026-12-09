@@ -540,7 +540,70 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     }
     code.mov(qword[r15 + JSO(pc)], rax);
     code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
-    if (InlineFastDispatch()) {
+    if (InlineFastDispatch() && conf.shared_translations) {
+        // x86Sim Inv 164: probe per-thread 128-entry L1D-resident IMP cache first (validated
+        // against *invalidate_gen_ptr), falling back to the 2-way shared FastDispatchTable on miss
+        // and refilling L1. Eliminates L2/L3 cache misses on the 8 MiB FastDispatchTable inside
+        // objc_msgSend (~26% of KBD typing stalls).
+        EmitStaticLocationDescriptor(location, rax);
+        Xbyak::Label imp_l1_flush, imp_l1_miss, imp_fd_way1, imp_fd_hit, imp_flush_loop;
+        code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
+        code.mov(rcx, qword[rcx]);
+        code.cmp(rcx, qword[r15 + JSO(objc_imp_gen)]);
+        code.jne(imp_l1_flush, Near);
+
+        code.mov(edx, ebx);
+        code.shr(edx, 2);
+        code.mov(eax, ebx);
+        code.shr(eax, 10);
+        code.xor_(edx, eax);
+        code.and_(edx, u32(A64JitState::ObjcImpCacheSize - 1));
+        code.shl(edx, 4);
+        code.cmp(rbx, qword[r15 + rdx + JSO(objc_imp_cache)]);
+        code.jne(imp_l1_miss, Near);
+        code.jmp(qword[r15 + rdx + JSO(objc_imp_cache) + 8]);
+
+        code.L(imp_l1_flush);
+        code.mov(qword[r15 + JSO(objc_imp_gen)], rcx);
+        code.mov(rax, u64(0xFFFFFFFFFFFFFFFFull));
+        code.lea(rdi, ptr[r15 + JSO(objc_imp_cache)]);
+        code.mov(ecx, u32(A64JitState::ObjcImpCacheSize));
+        code.L(imp_flush_loop);
+        code.mov(qword[rdi], rax);
+        code.add(rdi, 16);
+        code.dec(ecx);
+        code.jnz(imp_flush_loop);
+        code.mov(edx, ebx);
+        code.shr(edx, 2);
+        code.mov(eax, ebx);
+        code.shr(eax, 10);
+        code.xor_(edx, eax);
+        code.and_(edx, u32(A64JitState::ObjcImpCacheSize - 1));
+        code.shl(edx, 4);
+
+        code.L(imp_l1_miss);
+        EmitMovAbs64(rsi, reinterpret_cast<u64>(fast_dispatch_table.data()), RelocKind::FastDispatchTable);
+        code.mov(rcx, rbx);
+        code.crc32(rcx, rsi);
+        code.and_(ecx, dword[r15 + JSO(fd_mask)]);
+        code.movdqa(xmm0, xword[rsi + rcx]);
+        code.movq(rax, xmm0);
+        code.not_(rax);
+        code.cmp(rbx, rax);
+        code.je(imp_fd_hit, Near);
+        code.L(imp_fd_way1);
+        code.xor_(ecx, 16);
+        code.movdqa(xmm0, xword[rsi + rcx]);
+        code.movq(rax, xmm0);
+        code.not_(rax);
+        code.cmp(rbx, rax);
+        code.jne(terminal_handler_fast_dispatch_hint);
+        code.L(imp_fd_hit);
+        code.pextrq(rax, xmm0, 1);
+        code.mov(qword[r15 + rdx + JSO(objc_imp_cache)], rbx);
+        code.mov(qword[r15 + rdx + JSO(objc_imp_cache) + 8], rax);
+        code.jmp(rax);
+    } else if (InlineFastDispatch()) {
         // x86Sim Typing 1: the IMP's fast dispatch probe here (its own indirect jump; FPCR is the block's)
         block_sets_fpcr = false;
         EmitInlineFastDispatch(location, true);
