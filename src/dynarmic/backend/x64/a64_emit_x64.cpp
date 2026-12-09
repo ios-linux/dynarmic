@@ -578,6 +578,211 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
             ctx.EraseInstruction(inst);
         }
     }
+
+    // Pass 2c (Inv 171 F1-P1-1): fold pinned registers and single-use r15-relative A64GetX/W/SP
+    // directly into 2-op ALU/CMP operands and A64SetX/W/SP register moves.
+    {
+        struct RegGetInfo {
+            int reg;   // 0..30 = X0..X30, 31 = SP
+            u32 ver;
+            bool is32;
+        };
+        std::array<u32, 32> reg_ver{};
+        tsl::robin_map<IR::Inst*, RegGetInfo> reg_get_info;
+        std::vector<IR::Inst*> candidate_gets;
+
+        auto guest_off_of = [](int g) -> std::ptrdiff_t {
+            return g == 31
+                ? JSO(sp)
+                : JSO(reg) + static_cast<std::ptrdiff_t>(sizeof(u64) * static_cast<size_t>(g));
+        };
+
+        auto try_direct = [&](IR::Value val, bool want_is32, bool allow_mem) -> EmitContext::DirectOp {
+            if (val.IsImmediate()) {
+                return {};
+            }
+            IR::Inst* src = val.GetInst();
+            const auto it = reg_get_info.find(src);
+            if (it == reg_get_info.end() || it->second.is32 != want_is32) {
+                return {};
+            }
+            if (reg_ver[static_cast<size_t>(it->second.reg)] != it->second.ver) {
+                return {};
+            }
+            if (const int slot = pinned_slot_of(it->second.reg); slot >= 0) {
+                return {EmitContext::DirectOpKind::Pinned, pinned_host_of(slot), 0};
+            }
+            if (allow_mem && src->UseCount() == 1) {
+                return {EmitContext::DirectOpKind::GuestMem, Xbyak::Reg64{0}, guest_off_of(it->second.reg)};
+            }
+            return {};
+        };
+
+        auto bump_all_regs = [&] {
+            for (u32& v : reg_ver) {
+                v++;
+            }
+        };
+
+        for (auto& inst_ref : block) {
+            IR::Inst* inst = &inst_ref;
+            const auto op = inst->GetOpcode();
+            switch (op) {
+            case IR::Opcode::A64GetX: {
+                const int g = static_cast<int>(inst->GetArg(0).GetA64RegRef());
+                reg_get_info.emplace(inst, RegGetInfo{g, reg_ver[static_cast<size_t>(g)], false});
+                candidate_gets.push_back(inst);
+                break;
+            }
+            case IR::Opcode::A64GetW: {
+                const int g = static_cast<int>(inst->GetArg(0).GetA64RegRef());
+                reg_get_info.emplace(inst, RegGetInfo{g, reg_ver[static_cast<size_t>(g)], true});
+                candidate_gets.push_back(inst);
+                break;
+            }
+            case IR::Opcode::A64GetSP: {
+                reg_get_info.emplace(inst, RegGetInfo{31, reg_ver[31], false});
+                candidate_gets.push_back(inst);
+                break;
+            }
+            case IR::Opcode::A64SetX: {
+                const int g = static_cast<int>(inst->GetArg(0).GetA64RegRef());
+                if (!ctx.GetPinnedAddImm(inst).has_value()) {
+                    const bool dst_pinned = pinned_slot_of(g) >= 0;
+                    const auto dop = try_direct(inst->GetArg(1), false, dst_pinned);
+                    if (dop.kind != EmitContext::DirectOpKind::None) {
+                        inst->SetArg(1, IR::Value{u64(0)});
+                        ctx.SetDirectOps(inst, {dop, {}});
+                    }
+                }
+                reg_ver[static_cast<size_t>(g)]++;
+                break;
+            }
+            case IR::Opcode::A64SetW: {
+                const int g = static_cast<int>(inst->GetArg(0).GetA64RegRef());
+                if (pinned_slot_of(g) >= 0) {
+                    const auto dop = try_direct(inst->GetArg(1), true, true);
+                    if (dop.kind != EmitContext::DirectOpKind::None) {
+                        inst->SetArg(1, IR::Value{u64(0)});
+                        ctx.SetDirectOps(inst, {dop, {}});
+                    }
+                }
+                reg_ver[static_cast<size_t>(g)]++;
+                break;
+            }
+            case IR::Opcode::A64SetSP: {
+                if (!ctx.GetPinnedAddImm(inst).has_value()) {
+                    const bool dst_pinned = pinned_slot_of(31) >= 0;
+                    const auto dop = try_direct(inst->GetArg(0), false, dst_pinned);
+                    if (dop.kind != EmitContext::DirectOpKind::None) {
+                        inst->SetArg(0, IR::Value{u64(0)});
+                        ctx.SetDirectOps(inst, {dop, {}});
+                    }
+                }
+                reg_ver[31]++;
+                break;
+            }
+            case IR::Opcode::Add32:
+            case IR::Opcode::Add64: {
+                const bool is32 = op == IR::Opcode::Add32;
+                const bool has_flags = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp)
+                    || inst->GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp)
+                    || inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp);
+                const auto carry_in = inst->GetArg(2);
+                const bool lea_eligible = !has_flags && carry_in.IsImmediate() && !carry_in.GetU1();
+                EmitContext::DirectOpPair pair{};
+                if (lea_eligible) {
+                    pair.op0 = try_direct(inst->GetArg(0), is32, false);
+                    pair.op1 = try_direct(inst->GetArg(1), is32, pair.op0.kind == EmitContext::DirectOpKind::None);
+                } else {
+                    pair.op1 = try_direct(inst->GetArg(1), is32, true);
+                }
+                if (pair.op0.kind != EmitContext::DirectOpKind::None || pair.op1.kind != EmitContext::DirectOpKind::None) {
+                    if (pair.op0.kind != EmitContext::DirectOpKind::None) {
+                        inst->SetArg(0, IR::Value{u64(0)});
+                    }
+                    if (pair.op1.kind != EmitContext::DirectOpKind::None) {
+                        inst->SetArg(1, IR::Value{u64(0)});
+                    }
+                    ctx.SetDirectOps(inst, pair);
+                }
+                break;
+            }
+            case IR::Opcode::Sub32:
+            case IR::Opcode::Sub64: {
+                const bool is32 = op == IR::Opcode::Sub32;
+                const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
+                const auto overflow_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp);
+                const auto nzcv_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetNZCVFromOp);
+                const auto carry_in = inst->GetArg(2);
+                const bool is_cmp = inst->UseCount() == size_t(!!carry_inst + !!overflow_inst + !!nzcv_inst)
+                    && carry_in.IsImmediate() && carry_in.GetU1();
+                EmitContext::DirectOpPair pair{};
+                if (is_cmp) {
+                    pair.op0 = try_direct(inst->GetArg(0), is32, true);
+                    // Avoid cmp [mem], [mem]: allow op1 GuestMem only when op0 is not GuestMem.
+                    pair.op1 = try_direct(inst->GetArg(1), is32, pair.op0.kind != EmitContext::DirectOpKind::GuestMem);
+                } else {
+                    const bool has_flags = carry_inst || overflow_inst || nzcv_inst;
+                    const bool lea_eligible = !has_flags && carry_in.IsImmediate() && carry_in.GetU1()
+                        && inst->GetArg(1).IsImmediate()
+                        && [&] {
+                            const s64 v = static_cast<s64>(inst->GetArg(1).GetImmediateAsU64());
+                            return -s64(0x7FFFFFFF) <= v && v <= s64(0x7FFFFFFF);
+                        }();
+                    if (lea_eligible) {
+                        pair.op0 = try_direct(inst->GetArg(0), is32, false);
+                    } else {
+                        pair.op1 = try_direct(inst->GetArg(1), is32, true);
+                    }
+                }
+                if (pair.op0.kind != EmitContext::DirectOpKind::None || pair.op1.kind != EmitContext::DirectOpKind::None) {
+                    if (pair.op0.kind != EmitContext::DirectOpKind::None) {
+                        inst->SetArg(0, IR::Value{u64(0)});
+                    }
+                    if (pair.op1.kind != EmitContext::DirectOpKind::None) {
+                        inst->SetArg(1, IR::Value{u64(0)});
+                    }
+                    ctx.SetDirectOps(inst, pair);
+                }
+                break;
+            }
+            case IR::Opcode::And32:
+            case IR::Opcode::And64:
+            case IR::Opcode::Or32:
+            case IR::Opcode::Or64:
+            case IR::Opcode::Eor32:
+            case IR::Opcode::Eor64: {
+                const bool is32 = op == IR::Opcode::And32 || op == IR::Opcode::Or32 || op == IR::Opcode::Eor32;
+                const auto dop1 = try_direct(inst->GetArg(1), is32, true);
+                if (dop1.kind != EmitContext::DirectOpKind::None) {
+                    inst->SetArg(1, IR::Value{u64(0)});
+                    ctx.SetDirectOps(inst, {{}, dop1});
+                }
+                break;
+            }
+            case IR::Opcode::A64CallSupervisor:
+            case IR::Opcode::A64ExceptionRaised:
+            case IR::Opcode::A64DataCacheOperationRaised:
+            case IR::Opcode::A64InstructionCacheOperationRaised:
+            case IR::Opcode::A64InstructionSynchronizationBarrier:
+            case IR::Opcode::CallHostFunction:
+                bump_all_regs();
+                break;
+            default:
+                if (inst->WritesToCoreRegister()) {
+                    bump_all_regs();
+                }
+                break;
+            }
+        }
+
+        for (IR::Inst* inst : candidate_gets) {
+            if (!inst->HasUses()) {
+                ctx.EraseInstruction(inst);
+            }
+        }
+    }
 }
 
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
@@ -685,7 +890,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
                                      op == IR::Opcode::A64GetW ||
                                      op == IR::Opcode::A64GetSP ||
                                      ((op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetW) &&
-                                      !inst->GetArg(1).IsImmediate());
+                                      (!inst->GetArg(1).IsImmediate() ||
+                                       ctx.GetDirectOps(inst).op0.kind != EmitContext::DirectOpKind::None));
         const bool is_side_exit_if = op == IR::Opcode::A64SideExitIf;
         host_flags_hold_nzcv = host_flags_hold_nzcv && (is_side_exit_if || preserves_flags);
         // x86Sim Perf 22 + Inv 171: SetCheckBit(IsZero(x)) right after IsZero: its test/cmp left ZF = the bit
@@ -4819,8 +5025,13 @@ void A64EmitX64::EmitA64GetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
+    const auto dop = ctx.GetDirectOps(inst).op0;
     if (const auto p = PinnedHost(static_cast<int>(reg))) {
-        if (args[1].IsImmediate()) {
+        if (dop.kind == EmitContext::DirectOpKind::Pinned) {
+            code.mov(p->cvt32(), dop.pinned_reg.cvt32());
+        } else if (dop.kind == EmitContext::DirectOpKind::GuestMem) {
+            code.mov(p->cvt32(), dword[r15 + dop.guest_r15_off]);
+        } else if (args[1].IsImmediate()) {
             code.mov(p->cvt32(), static_cast<u32>(args[1].GetImmediateU64()));
         } else {
             code.mov(p->cvt32(), ctx.reg_alloc.UseGpr(args[1]).cvt32());
@@ -4841,6 +5052,7 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
+    const auto dop = ctx.GetDirectOps(inst).op0;
     if (const auto p = PinnedHost(static_cast<int>(reg))) {
         if (const auto delta = ctx.GetPinnedAddImm(inst)) {
             if (*delta != 0) {
@@ -4849,7 +5061,13 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
             }
             return;
         }
-        if (args[1].IsImmediate()) {
+        if (dop.kind == EmitContext::DirectOpKind::Pinned) {
+            if (p->getIdx() != dop.pinned_reg.getIdx()) {
+                code.mov(*p, dop.pinned_reg);
+            }
+        } else if (dop.kind == EmitContext::DirectOpKind::GuestMem) {
+            code.mov(*p, qword[r15 + dop.guest_r15_off]);
+        } else if (args[1].IsImmediate()) {
             code.mov(*p, args[1].GetImmediateU64());
         } else if (args[1].IsInXmm()) {
             code.movq(*p, ctx.reg_alloc.UseXmm(args[1]));
@@ -4859,7 +5077,9 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
         return;
     }
     const auto addr = qword[r15 + JSO(reg) + sizeof(u64) * static_cast<size_t>(reg)];
-    if (args[1].FitsInImmediateS32()) {
+    if (dop.kind == EmitContext::DirectOpKind::Pinned) {
+        code.mov(addr, dop.pinned_reg);
+    } else if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
     } else if (args[1].IsInXmm()) {
         const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[1]);
@@ -4904,6 +5124,7 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dop = ctx.GetDirectOps(inst).op0;
     if (const auto p = PinnedHost(31)) {
         if (const auto delta = ctx.GetPinnedAddImm(inst)) {
             if (*delta != 0) {
@@ -4912,7 +5133,13 @@ void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
             }
             return;
         }
-        if (args[0].IsImmediate()) {
+        if (dop.kind == EmitContext::DirectOpKind::Pinned) {
+            if (p->getIdx() != dop.pinned_reg.getIdx()) {
+                code.mov(*p, dop.pinned_reg);
+            }
+        } else if (dop.kind == EmitContext::DirectOpKind::GuestMem) {
+            code.mov(*p, qword[r15 + dop.guest_r15_off]);
+        } else if (args[0].IsImmediate()) {
             code.mov(*p, args[0].GetImmediateU64());
         } else if (args[0].IsInXmm()) {
             code.movq(*p, ctx.reg_alloc.UseXmm(args[0]));
@@ -4922,7 +5149,9 @@ void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
         return;
     }
     const auto addr = qword[r15 + JSO(sp)];
-    if (args[0].FitsInImmediateS32()) {
+    if (dop.kind == EmitContext::DirectOpKind::Pinned) {
+        code.mov(addr, dop.pinned_reg);
+    } else if (args[0].FitsInImmediateS32()) {
         code.mov(addr, args[0].GetImmediateS32());
     } else if (args[0].IsInXmm()) {
         const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(args[0]);
