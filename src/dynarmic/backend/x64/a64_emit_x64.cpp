@@ -615,10 +615,13 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
                 }
             }
             // Inv 174 (J2): direct pinned-value Fastmem stores (`STR X0/W0/X8/W8/SP`) — skips scratch copy.
+            const auto is_ordered_acc = [](IR::AccType a) {
+                return a == IR::AccType::ORDERED || a == IR::AccType::ORDEREDRW || a == IR::AccType::LIMITEDORDERED;
+            };
             const auto mop = inst->GetOpcode();
             if ((mop == IR::Opcode::A64WriteMemory8 || mop == IR::Opcode::A64WriteMemory16 ||
                  mop == IR::Opcode::A64WriteMemory32 || mop == IR::Opcode::A64WriteMemory64) &&
-                !IsOrdered(inst->GetArg(3).GetAccType()) && !inst->GetArg(2).IsImmediate()) {
+                !is_ordered_acc(inst->GetArg(3).GetAccType()) && !inst->GetArg(2).IsImmediate()) {
                 IR::Inst* val = inst->GetArg(2).GetInst();
                 const auto gval = get_info.find(val);
                 if (gval != get_info.end() && vit != inst_ver.end() && vit->second[gval->second.slot] == gval->second.ver &&
@@ -646,7 +649,9 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
                 lop != IR::Opcode::A64ReadMemory32 && lop != IR::Opcode::A64ReadMemory64) {
                 continue;
             }
-            if (load->UseCount() != 1 || IsOrdered(load->GetArg(2).GetAccType()) || !ShouldFastmem(ctx, load).has_value()) {
+            const auto acc = load->GetArg(2).GetAccType();
+            const bool load_ordered = acc == IR::AccType::ORDERED || acc == IR::AccType::ORDEREDRW || acc == IR::AccType::LIMITEDORDERED;
+            if (load->UseCount() != 1 || load_ordered || !ShouldFastmem(ctx, load).has_value()) {
                 continue;
             }
             auto next_iter = std::next(iter);
