@@ -412,6 +412,10 @@ struct UserConfig {
     const std::size_t* inline_hook_count = nullptr;
     /// x86Sim Inv 165: pointer to process-global packed (u64(sdk) << 32) | base_platform for DyldProgSdkAtLeast.
     const std::uint64_t* dyld_main_sdk_ptr = nullptr;
+    /// x86Sim Inv 170 (E2): optional fixed-address storage for SharedCode::invalidate_gen (in FixedData,
+    /// fixed rel32 offset from code cache) so PopRSBHint/ObjcCallSiteIC/InlineObjCMsgSend use a single
+    /// RIP-relative load instead of a 2-load pointer chase through A64JitState::invalidate_gen_ptr.
+    std::uint64_t* external_invalidate_gen = nullptr;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

@@ -23,6 +23,7 @@
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include <immintrin.h>
 #include <algorithm>
+#include <limits>
 #include <cstdio>
 #include <atomic>
 #include <cstdlib>
@@ -253,11 +254,28 @@ std::string A64EmitX64::BlockCountHistogram() {
 }
 
 void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block) {
-    if (!FastmemUnchecked(conf) || ctx.checked_memory || conf.check_halt_on_memory_access || !exception_handler.SupportsFastmem()) {
-        return;
-    }
+    const bool fastmem_ok = FastmemUnchecked(conf) && !ctx.checked_memory && !conf.check_halt_on_memory_access && exception_handler.SupportsFastmem();
+
+    auto pinned_slot_of = [&](int guest) -> int {
+        if (guest < 0 || guest > 31) {
+            return -1;
+        }
+        for (int i = 0; i < 4; i++) {
+            if (conf.pinned_regs[i] == guest) {
+                return i;
+            }
+        }
+        return -1;
+    };
+    auto pinned_host_of = [](int slot) -> Xbyak::Reg64 {
+        static const Xbyak::Reg64 hosts[4] = {Xbyak::util::r12, Xbyak::util::r13, Xbyak::util::r14, Xbyak::util::rbp};
+        return hosts[slot];
+    };
 
     auto is_foldable_mem = [&](IR::Inst* inst) -> bool {
+        if (!fastmem_ok) {
+            return false;
+        }
         switch (inst->GetOpcode()) {
         case IR::Opcode::A64ReadMemory8:
         case IR::Opcode::A64ReadMemory16:
@@ -314,6 +332,112 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
         return std::nullopt;
     };
 
+    // Pass 0 (forward): track per-pinned-register write versions for safe direct [rbp/r13/r14 + disp32]
+    // addressing and in-place `lea *p, [*p + s32]` on pinned A64SetSP / A64SetX.
+    struct PinnedGetInfo {
+        int slot;
+        u32 ver;
+    };
+    std::array<u32, 4> pinned_ver{0, 0, 0, 0};
+    tsl::robin_map<IR::Inst*, PinnedGetInfo> get_info;
+    std::vector<IR::Inst*> get_list;
+    tsl::robin_map<IR::Inst*, std::array<u32, 4>> inst_ver;
+    for (auto& inst_ref : block) {
+        IR::Inst* inst = &inst_ref;
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::A64GetSP:
+            if (const int slot = pinned_slot_of(31); slot >= 0) {
+                get_info.emplace(inst, PinnedGetInfo{slot, pinned_ver[slot]});
+                get_list.push_back(inst);
+            }
+            break;
+        case IR::Opcode::A64GetX:
+            if (const int slot = pinned_slot_of(static_cast<int>(inst->GetArg(0).GetA64RegRef())); slot >= 0) {
+                get_info.emplace(inst, PinnedGetInfo{slot, pinned_ver[slot]});
+                get_list.push_back(inst);
+            }
+            break;
+        case IR::Opcode::A64SetSP:
+            if (const int slot = pinned_slot_of(31); slot >= 0) {
+                inst_ver.emplace(inst, pinned_ver);
+                pinned_ver[slot]++;
+            }
+            break;
+        case IR::Opcode::A64SetX:
+            if (const int slot = pinned_slot_of(static_cast<int>(inst->GetArg(0).GetA64RegRef())); slot >= 0) {
+                inst_ver.emplace(inst, pinned_ver);
+                pinned_ver[slot]++;
+            }
+            break;
+        case IR::Opcode::A64SetW:
+            if (const int slot = pinned_slot_of(static_cast<int>(inst->GetArg(0).GetA64RegRef())); slot >= 0) {
+                pinned_ver[slot]++;
+            }
+            break;
+        case IR::Opcode::A64CallSupervisor:
+        case IR::Opcode::A64ExceptionRaised:
+        case IR::Opcode::A64DataCacheOperationRaised:
+        case IR::Opcode::A64InstructionCacheOperationRaised:
+        case IR::Opcode::A64InstructionSynchronizationBarrier:
+        case IR::Opcode::CallHostFunction:
+            for (u32& v : pinned_ver) {
+                v++;
+            }
+            break;
+        default:
+            if (is_foldable_mem(inst)) {
+                inst_ver.emplace(inst, pinned_ver);
+            }
+            break;
+        }
+    }
+
+    auto try_resolve_pinned_set = [&](IR::Inst* inst) -> std::optional<std::pair<size_t, s32>> {
+        int slot = -1;
+        size_t val_idx = 0;
+        if (inst->GetOpcode() == IR::Opcode::A64SetSP) {
+            slot = pinned_slot_of(31);
+            val_idx = 0;
+        } else if (inst->GetOpcode() == IR::Opcode::A64SetX) {
+            slot = pinned_slot_of(static_cast<int>(inst->GetArg(0).GetA64RegRef()));
+            val_idx = 1;
+        } else {
+            return std::nullopt;
+        }
+        if (slot < 0) {
+            return std::nullopt;
+        }
+        const auto val = inst->GetArg(val_idx);
+        if (val.IsImmediate()) {
+            return std::nullopt;
+        }
+        const auto vit = inst_ver.find(inst);
+        if (vit == inst_ver.end()) {
+            return std::nullopt;
+        }
+        const u32 cur_ver = vit->second[slot];
+        IR::Inst* cur = val.GetInst();
+        s64 total_disp = 0;
+        while (true) {
+            const auto git = get_info.find(cur);
+            if (git != get_info.end() && git->second.slot == slot && git->second.ver == cur_ver) {
+                return std::make_pair(val_idx, static_cast<s32>(total_disp));
+            }
+            const auto m = match_offset(cur);
+            if (!m.has_value()) {
+                return std::nullopt;
+            }
+            const s64 next_disp = total_disp + m->second;
+            if (next_disp < -0x7FFFFFFFLL || next_disp > 0x7FFFFFFFLL) {
+                return std::nullopt;
+            }
+            cur = m->first;
+            total_disp = next_disp;
+        }
+    };
+
+    // Pass 1 (reverse): find Add64/Sub64 nodes whose every consumer is a foldable memory op,
+    // a foldable pinned SetSP/SetX, or another erasable Add64/Sub64.
     tsl::robin_map<IR::Inst*, size_t> foldable_uses;
     tsl::robin_set<IR::Inst*> can_erase;
     std::vector<IR::Inst*> erase_order;
@@ -323,6 +447,11 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
             IR::Inst* addr = inst->GetArg(1).GetInst();
             if (match_offset(addr).has_value()) {
                 foldable_uses[addr]++;
+            }
+        } else if (const auto ps = try_resolve_pinned_set(inst); ps.has_value()) {
+            IR::Inst* val = inst->GetArg(ps->first).GetInst();
+            if (match_offset(val).has_value()) {
+                foldable_uses[val]++;
             }
         } else if (const auto m = match_offset(inst); m.has_value()) {
             const auto fit = foldable_uses.find(inst);
@@ -335,36 +464,50 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
             }
         }
     }
-    if (erase_order.empty()) {
-        return;
-    }
 
+    // Pass 2 (forward): rewrite foldable memory ops (disp32 + direct pinned base) and pinned SetSP/SetX.
     for (auto& inst_ref : block) {
         IR::Inst* inst = &inst_ref;
-        if (!is_foldable_mem(inst)) {
-            continue;
-        }
-        IR::Inst* cur = inst->GetArg(1).GetInst();
-        s64 total_disp = 0;
-        while (can_erase.count(cur)) {
-            const auto m = match_offset(cur);
-            if (!m.has_value()) {
-                break;
+        if (is_foldable_mem(inst)) {
+            IR::Inst* cur = inst->GetArg(1).GetInst();
+            s64 total_disp = 0;
+            while (can_erase.count(cur)) {
+                const auto m = match_offset(cur);
+                if (!m.has_value()) {
+                    break;
+                }
+                const s64 next_disp = total_disp + m->second;
+                if (next_disp < -0x7FFFFFFFLL || next_disp > 0x7FFFFFFFLL) {
+                    break;
+                }
+                cur = m->first;
+                total_disp = next_disp;
             }
-            const s64 next_disp = total_disp + m->second;
-            if (next_disp < -0x7FFFFFFFLL || next_disp > 0x7FFFFFFFLL) {
-                break;
+            const auto git = get_info.find(cur);
+            const auto vit = inst_ver.find(inst);
+            if (git != get_info.end() && vit != inst_ver.end() && vit->second[git->second.slot] == git->second.ver) {
+                inst->SetArg(1, IR::Value{u64(0)});
+                ctx.SetMemPinnedBase(inst, pinned_host_of(git->second.slot));
+                if (total_disp != 0) {
+                    ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
+                }
+            } else if (cur != inst->GetArg(1).GetInst()) {
+                inst->SetArg(1, IR::Value{cur});
+                ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
             }
-            cur = m->first;
-            total_disp = next_disp;
-        }
-        if (cur != inst->GetArg(1).GetInst()) {
-            inst->SetArg(1, IR::Value{cur});
-            ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
+        } else if (const auto ps = try_resolve_pinned_set(inst); ps.has_value()) {
+            inst->SetArg(ps->first, IR::Value{u64(0)});
+            ctx.SetPinnedAddImm(inst, ps->second);
         }
     }
 
+    // Pass 3: erase dead folded Add64/Sub64 chains, then dead pinned A64GetSP/A64GetX reads.
     for (IR::Inst* inst : erase_order) {
+        if (!inst->HasUses()) {
+            ctx.EraseInstruction(inst);
+        }
+    }
+    for (IR::Inst* inst : get_list) {
         if (!inst->HasUses()) {
             ctx.EraseInstruction(inst);
         }
@@ -675,8 +818,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         EmitStaticLocationDescriptor(location, rax);
         Xbyak::Label imp_l1_flush, imp_l1_miss, imp_fd_way1, imp_fd_hit, imp_fd_miss, imp_flush_loop, site_flush_loop;
         Xbyak::Label ic_populate_and_jmp, ic_skip_pop;
-        code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
-        code.mov(rcx, qword[rcx]);
+        EmitLoadInvalidateGen(rcx);
         code.cmp(rcx, qword[r15 + JSO(objc_imp_gen)]);
         code.jne(imp_l1_flush, Near);
 
@@ -2595,6 +2737,23 @@ void A64EmitX64::EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind
     code.mov(reg, value);
 }
 
+void A64EmitX64::EmitLoadInvalidateGen(const Xbyak::Reg64& dst) {
+    if (conf.external_invalidate_gen && dst.getIdx() < 8) {
+        const s64 rel = static_cast<s64>(reinterpret_cast<u64>(conf.external_invalidate_gen)) -
+                        static_cast<s64>(reinterpret_cast<u64>(code.getCurr()) + 7);
+        if (rel >= std::numeric_limits<s32>::min() && rel <= std::numeric_limits<s32>::max()) {
+            // 7-byte RIP-relative load: mov r64, qword [rip + disp32]
+            code.db(0x48);
+            code.db(0x8B);
+            code.db(static_cast<u8>((dst.getIdx() << 3) | 0x05));
+            code.dd(static_cast<u32>(static_cast<s32>(rel)));
+            return;
+        }
+    }
+    code.mov(dst, qword[r15 + JSO(invalidate_gen_ptr)]);
+    code.mov(dst, qword[dst]);
+}
+
 std::vector<u64> A64EmitX64::DynamicDescriptors(u64 lo, u64 hi) {
     std::unique_lock lock{shared_mutex};
     std::vector<u64> v;
@@ -2868,6 +3027,8 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         reinterpret_cast<u64>(conf.inline_objc_miss_counter);
     hdr.old_bases[static_cast<size_t>(RelocKind::CallbackThis)] =
         reinterpret_cast<u64>(conf.callbacks);
+    hdr.old_bases[static_cast<size_t>(RelocKind::ExternalInvalidateGen)] =
+        reinterpret_cast<u64>(conf.external_invalidate_gen);
     // Emitted blocks RIP-load FP/vector immediates from BlockOfCode's ConstantPool (prelude).
     // A warm process only populates pool slots touched by GenRunCode; Emit slots stay zero and
     // movi-derived stores (e.g. dyld hash-table mask=1) write 0 → classic warm MAPERR.
@@ -3356,6 +3517,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         reinterpret_cast<u64>(conf.inline_objc_miss_counter);
     new_bases[static_cast<size_t>(RelocKind::CallbackThis)] =
         reinterpret_cast<u64>(conf.callbacks);
+    new_bases[static_cast<size_t>(RelocKind::ExternalInvalidateGen)] =
+        reinterpret_cast<u64>(conf.external_invalidate_gen);
 
     // Refuse kinds we cannot relocate (old base was set, new base is null, or vice versa for counters/callback).
     for (size_t k = 0; k < static_cast<size_t>(RelocKind::Count); k++) {
@@ -3368,7 +3531,18 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                 std::fclose(f);
                 return 0;
             }
-            // Objc counters: allow both-null; if only one side has them, refuse.
+            // Objc counters / external_invalidate_gen: allow both-null; if only one side has them, refuse.
+            std::fclose(f);
+            return 0;
+        }
+    }
+    // Inv 170 (E2): RIP-relative invalidate_gen embeds fixed (external_invalidate_gen - CodeBegin) delta.
+    if (new_bases[static_cast<size_t>(RelocKind::ExternalInvalidateGen)] != 0) {
+        const s64 old_delta = static_cast<s64>(hdr.old_bases[static_cast<size_t>(RelocKind::ExternalInvalidateGen)]) -
+                              static_cast<s64>(hdr.old_bases[static_cast<size_t>(RelocKind::CodeBegin)]);
+        const s64 new_delta = static_cast<s64>(new_bases[static_cast<size_t>(RelocKind::ExternalInvalidateGen)]) -
+                              static_cast<s64>(new_bases[static_cast<size_t>(RelocKind::CodeBegin)]);
+        if (old_delta != new_delta) {
             std::fclose(f);
             return 0;
         }
@@ -4175,8 +4349,7 @@ void A64EmitX64::GenTerminalHandlers() {
     calculate_location_descriptor();
     Xbyak::Label rsb_gen_stale;
     if (conf.shared_translations && conf.HasOptimization(OptimizationFlag::FastDispatch)) {
-        code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
-        code.mov(rcx, qword[rcx]);
+        EmitLoadInvalidateGen(rcx);
         code.cmp(rcx, qword[r15 + JSO(rsb_gen)]);
         code.jne(rsb_gen_stale, code.T_NEAR);
     }
@@ -4572,6 +4745,13 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Reg reg = inst->GetArg(0).GetA64RegRef();
     if (const auto p = PinnedHost(static_cast<int>(reg))) {
+        if (const auto delta = ctx.GetPinnedAddImm(inst)) {
+            if (*delta != 0) {
+                code.lea(*p, *delta > 0 ? ptr[*p + static_cast<size_t>(*delta)]
+                                        : ptr[*p - static_cast<size_t>(-static_cast<s64>(*delta))]);
+            }
+            return;
+        }
         if (args[1].IsImmediate()) {
             code.mov(*p, args[1].GetImmediateU64());
         } else if (args[1].IsInXmm()) {
@@ -4628,6 +4808,13 @@ void A64EmitX64::EmitA64SetQ(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64SetSP(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (const auto p = PinnedHost(31)) {
+        if (const auto delta = ctx.GetPinnedAddImm(inst)) {
+            if (*delta != 0) {
+                code.lea(*p, *delta > 0 ? ptr[*p + static_cast<size_t>(*delta)]
+                                        : ptr[*p - static_cast<size_t>(-static_cast<s64>(*delta))]);
+            }
+            return;
+        }
         if (args[0].IsImmediate()) {
             code.mov(*p, args[0].GetImmediateU64());
         } else if (args[0].IsInXmm()) {
@@ -4920,8 +5107,7 @@ void A64EmitX64::EmitObjcCallSiteIC(IR::LocationDescriptor initial_location, boo
     code.mov(rax, qword[r8]);                                // live bucket->imp
     code.cmp(rax, qword[r15 + ic_off + offsetof(A64JitState::ObjcSiteICEntry, stored_imp)]);
     code.jne(ic_miss, Near);                                 // catches in-place swizzle
-    code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
-    code.mov(rcx, qword[rcx]);
+    EmitLoadInvalidateGen(rcx);
     code.cmp(rcx, qword[r15 + JSO(objc_imp_gen)]);
     code.jne(ic_miss, Near);                                 // catches JIT invalidation
     if (is_super2) {
@@ -5082,8 +5268,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor i
             code.mov(rbx, qword[r15 + JSO(pc)]);
             EmitStaticLocationDescriptor(initial_location, rbx);
         }
-        code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
-        code.mov(rcx, qword[rcx]);
+        EmitLoadInvalidateGen(rcx);
         code.cmp(rcx, qword[r15 + JSO(rsb_gen)]);
         code.jne(terminal_handler_pop_rsb_hint);  // resets the RSB, then dispatches
         code.mov(eax, dword[r15 + JSO(rsb_ptr)]);
