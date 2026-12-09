@@ -1089,7 +1089,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     // x86Sim Inv 169: fold [base + disp32] into unchecked fastmem loads/stores before emitting.
     FoldFastmemDisplacements(ctx, block);
 
-    host_flags_hold_nzcv = false;
+    host_flags_mode = HostFlagsMode::None;
     host_check_bit_flag = EmitContext::CheckBitFlag::None;
     host_rbx_holds_pc = false;
     set_pc_feeds_terminal = false;
@@ -1106,17 +1106,22 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
             && inst->GetOpcode() == IR::Opcode::A64SetPC
             && std::next(iter) == block.end();
 
-        // x86Sim Perf 21: SetNZCV of GetNZCVFromOp(op) right after op and its pseudo-op leaves the host flags = NZCV
-        bool flags_after = false;
+        // x86Sim Perf 21 + Inv 175 (K2): SetNZCV of GetNZCVFromOp(op) or FPCompare32/64 leaves live host RFLAGS
+        HostFlagsMode flags_after = HostFlagsMode::None;
         if (inst->GetOpcode() == IR::Opcode::A64SetNZCV && !inst->GetArg(0).IsImmediate()) {
             IR::Inst* nz = inst->GetArg(0).GetInst();
-            flags_after = nz->GetOpcode() == IR::Opcode::GetNZCVFromOp && nz == prev_inst && !nz->GetArg(0).IsImmediate() &&
-                          nz->GetArg(0).GetInst() == prev_prev_inst;
+            if (nz->GetOpcode() == IR::Opcode::GetNZCVFromOp && nz == prev_inst && !nz->GetArg(0).IsImmediate() &&
+                nz->GetArg(0).GetInst() == prev_prev_inst) {
+                flags_after = HostFlagsMode::IntegerNZCV;
+            } else if ((nz->GetOpcode() == IR::Opcode::FPCompare32 || nz->GetOpcode() == IR::Opcode::FPCompare64) &&
+                       nz == prev_inst) {
+                flags_after = HostFlagsMode::FloatCompare;
+            }
         }
         // x86Sim Perf 21 + Inv 171 (F1-P0-1): side exits and ConditionalSelect32/64 after
-        // SetNZCV(GetNZCVFromOp) can reuse live host RFLAGS directly without mov+sahf.
+        // SetNZCV(GetNZCVFromOp/FPCompare) can reuse live host RFLAGS directly without mov+sahf.
         // Guest reg reads (GetX/W/SP) and non-immediate writes (SetX/W) emit only mov/lea/movq
-        // and never modify RFLAGS, so CMP; CSEL; (CSEL/B.cond) keeps live RFLAGS across them.
+        // and never modify RFLAGS, so CMP/FCMP; CSEL; (CSEL/B.cond) keeps live RFLAGS across them.
         const auto op = inst->GetOpcode();
         const bool is_csel = op == IR::Opcode::ConditionalSelect32 ||
                              op == IR::Opcode::ConditionalSelect64;
@@ -1128,7 +1133,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
                                       (!inst->GetArg(1).IsImmediate() ||
                                        ctx.GetDirectOps(inst).op0.kind != EmitContext::DirectOpKind::None));
         const bool is_side_exit_if = op == IR::Opcode::A64SideExitIf;
-        host_flags_hold_nzcv = host_flags_hold_nzcv && (is_side_exit_if || preserves_flags);
+        if (!(is_side_exit_if || preserves_flags)) {
+            host_flags_mode = HostFlagsMode::None;
+        }
         // x86Sim Perf 22 + Inv 171/172 (H2-1): live check-bit flag from preceding IsZero or TestBit.
         EmitContext::CheckBitFlag cbf_after = EmitContext::CheckBitFlag::None;
         if (op == IR::Opcode::A64SetCheckBit) {
@@ -1172,10 +1179,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
 
         ctx.reg_alloc.EndOfAllocScope();
-        if (flags_after) {
-            host_flags_hold_nzcv = true;
+        if (flags_after != HostFlagsMode::None) {
+            host_flags_mode = flags_after;
         } else if (!preserves_flags) {
-            host_flags_hold_nzcv = false;
+            host_flags_mode = HostFlagsMode::None;
         }
         host_check_bit_flag = cbf_after;
         prev_prev_inst = prev_inst;
@@ -1183,7 +1190,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
         if (conf.very_verbose_debugging_output) {
             EmitVerboseDebuggingOutput(reg_alloc);
-            host_flags_hold_nzcv = false;  // the dump's code changed the host flags
+            host_flags_mode = HostFlagsMode::None;  // the dump's code changed the host flags
             host_check_bit_flag = EmitContext::CheckBitFlag::None;
             host_rbx_holds_pc = false;
         }
@@ -1193,13 +1200,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
     if (conf.enable_cycle_counting) {
         EmitAddCycles(block.CycleCount());
-        host_flags_hold_nzcv = false;  // its sub changed the host flags
+        host_flags_mode = HostFlagsMode::None;  // its sub changed the host flags
         host_check_bit_flag = EmitContext::CheckBitFlag::None;
         host_rbx_holds_pc = false;
     }
     block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
     EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
-    host_flags_hold_nzcv = false;
+    host_flags_mode = HostFlagsMode::None;
     host_check_bit_flag = EmitContext::CheckBitFlag::None;
     host_rbx_holds_pc = false;
     set_pc_feeds_terminal = false;
@@ -5426,7 +5433,7 @@ CodePtr A64EmitX64::EmitInterpStub(const void* fn) {
 // left there. The path not taken jumps over it and keeps every register: RAX, EmitCond's and the link's scratch, is
 // reserved first so no live value is in it.
 void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target) {
-    host_flags_hold_nzcv = false;
+    host_flags_mode = HostFlagsMode::None;
     host_check_bit_flag = EmitContext::CheckBitFlag::None;
     host_rbx_holds_pc = false;
     EmitTerminal(IR::Term::LinkBlock{target}, ctx.Location().SetSingleStepping(false), false);
@@ -5437,7 +5444,10 @@ void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::Cond cond = args[0].GetImmediateCond();
     const IR::LocationDescriptor target{args[1].GetImmediateU64()};
     ASSERT(cond != IR::Cond::AL && cond != IR::Cond::NV);
-    if (!host_flags_hold_nzcv || cond == IR::Cond::HI || cond == IR::Cond::LS) {
+    const bool live_cond_ok =
+        (host_flags_mode == HostFlagsMode::IntegerNZCV && cond != IR::Cond::HI && cond != IR::Cond::LS) ||
+        (host_flags_mode == HostFlagsMode::FloatCompare && IsFloatCompareLiveCond(cond));
+    if (!live_cond_ok) {
         ctx.reg_alloc.ScratchGpr(HostLoc::RAX);  // EmitCondTo loads NZCV into eax when live flags unavailable
     }
     // Inv 171 (F1-P0-2): emit the taken link stub out-of-line in deferred_emits so the hot
@@ -6441,7 +6451,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescr
         code.jz(fail, code.T_NEAR);
         break;
     }
-    host_flags_hold_nzcv = false;
+    host_flags_mode = HostFlagsMode::None;
     host_check_bit_flag = EmitContext::CheckBitFlag::None;
     EmitTerminal(terminal.then_, initial_location, is_single_step);
     code.L(fail);
@@ -6449,7 +6459,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescr
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
-    host_flags_hold_nzcv = false;  // the cmp below
+    host_flags_mode = HostFlagsMode::None;  // the cmp below
     code.cmp(dword[r15 + JSO(halt_reason)], 0);
     code.jne(code.GetForceReturnFromRunCodeAddress());
     EmitTerminal(terminal.else_, initial_location, is_single_step);

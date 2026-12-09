@@ -634,7 +634,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
     if constexpr (fsize != 16) {
         const bool needs_rounding_correction = ctx.FPCR().FZ();
-        const bool needs_nan_correction = !ctx.FPCR().DN();
+        const bool needs_nan_correction = !ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN);
 
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
             const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
@@ -646,7 +646,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
             } else {
                 FCODE(vfmadd231s)(result, operand2, operand3);
             }
-            if (ctx.FPCR().DN()) {
+            if (ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
                 ForceToDefaultNaN<fsize>(code, result);
             }
 
@@ -1433,37 +1433,33 @@ void EmitX64::EmitFPSub64(EmitContext& ctx, IR::Inst* inst) {
     FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd);
 }
 
-static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
-    ctx.reg_alloc.ScratchGpr(HostLoc::RCX);  // shifting requires use of cl
-    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr();
-
-    //               x64 flags    ARM flags
-    //               ZF  PF  CF     NZCV
-    // Unordered      1   1   1     0011
-    // Greater than   0   0   0     0010
-    // Less than      0   0   1     1000
-    // Equal          1   0   0     0110
+static void SetFpscrNzcvFromFlags(BlockOfCode& code, Xbyak::Reg64 nzcv, Xbyak::Reg64 tmp) {
+    //               x64 flags    ARM flags   ARM as x64 (16-bit)
+    //               ZF  PF  CF     NZCV      NZ-----C-------V
+    // Greater than   0   0   0     0010      0x0100
+    // Less than      0   0   1     1000      0x8000
+    // Equal          1   0   0     0110      0x4100
+    // Unordered      1   1   1     0011      0x0101
     //
-    // Thus we can take use ZF:CF as an index into an array like so:
-    //  x64      ARM      ARM as x64
-    // ZF:CF     NZCV     NZ-----C-------V
-    //   0       0010     0000000100000000 = 0x0100
-    //   1       1000     1000000000000000 = 0x8000
-    //   2       0110     0100000100000000 = 0x4100
-    //   3       0011     0000000100000001 = 0x0101
-
-    code.mov(nzcv, 0x0101'4100'8000'0100);
-    code.sete(cl);
-    code.rcl(cl, 5);  // cl = ZF:CF:0000
-    code.shr(nzcv, cl);
-
-    return nzcv;
+    // Inv 175 (K2): Pure mov+cmov avoids microcoded `rcl cl, 5` and preserves x64 RFLAGS (ZF/PF/CF)
+    // untouched so a following B.cond / SideExitIf / CSEL can branch directly on ucomis flags.
+    const Xbyak::Reg32 nzcv32 = nzcv.cvt32();
+    const Xbyak::Reg32 tmp32 = tmp.cvt32();
+    code.mov(nzcv32, 0x0100);
+    code.mov(tmp32, 0x8000);
+    code.cmovc(nzcv32, tmp32);
+    code.mov(tmp32, 0x4100);
+    code.cmove(nzcv32, tmp32);
+    code.mov(tmp32, 0x0101);
+    code.cmovp(nzcv32, tmp32);
 }
 
 void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(args[0]);
     const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr();
+    const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
     const bool exc_on_qnan = args[2].GetImmediateU1();
 
     if (exc_on_qnan) {
@@ -1472,7 +1468,7 @@ void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
         code.ucomiss(reg_a, reg_b);
     }
 
-    const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
+    SetFpscrNzcvFromFlags(code, nzcv, tmp);
     ctx.reg_alloc.DefineValue(inst, nzcv);
 }
 
@@ -1480,6 +1476,8 @@ void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(args[0]);
     const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr();
+    const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
     const bool exc_on_qnan = args[2].GetImmediateU1();
 
     if (exc_on_qnan) {
@@ -1488,7 +1486,7 @@ void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
         code.ucomisd(reg_a, reg_b);
     }
 
-    const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
+    SetFpscrNzcvFromFlags(code, nzcv, tmp);
     ctx.reg_alloc.DefineValue(inst, nzcv);
 }
 

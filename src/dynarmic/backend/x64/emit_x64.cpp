@@ -525,7 +525,7 @@ void EmitX64::EmitAddCycles(size_t cycles) {
 }
 
 void EmitX64::EmitCondTo(IR::Cond cond, Xbyak::Label& pass) {
-    if (host_flags_hold_nzcv) {
+    if (host_flags_mode == HostFlagsMode::IntegerNZCV) {
         // x86Sim Perf 21: CF is the guest's C here (subtractions inverted it before capturing), ZF/SF/OF are Z/N/V
         switch (cond) {
         case IR::Cond::EQ: code.jz(pass, code.T_NEAR); return;
@@ -541,6 +541,23 @@ void EmitX64::EmitCondTo(IR::Cond cond, Xbyak::Label& pass) {
         case IR::Cond::GT: code.jg(pass, code.T_NEAR); return;
         case IR::Cond::LE: code.jle(pass, code.T_NEAR); return;
         default: break;  // HI/LS (C and Z together): from the stored NZCV below
+        }
+    } else if (host_flags_mode == HostFlagsMode::FloatCompare) {
+        // Inv 175 (K2): live ucomiss/ucomisd RFLAGS (ZF, PF, CF) map exactly (including NaN) to ARM conds:
+        //   GT (a > b ordered)         <=> CF==0 && ZF==0 (ja)
+        //   LE (a <= b || unordered)   <=> CF==1 || ZF==1 (jbe)
+        //   GE (a >= b ordered)        <=> CF==0          (jae)
+        //   LT (a < b || unordered)    <=> CF==1          (jb)
+        //   VS (unordered)             <=> PF==1          (jp)
+        //   VC (ordered)               <=> PF==0          (jnp)
+        switch (cond) {
+        case IR::Cond::GT: code.ja(pass, code.T_NEAR); return;
+        case IR::Cond::LE: code.jbe(pass, code.T_NEAR); return;
+        case IR::Cond::GE: code.jae(pass, code.T_NEAR); return;
+        case IR::Cond::LT: code.jb(pass, code.T_NEAR); return;
+        case IR::Cond::VS: code.jp(pass, code.T_NEAR); return;
+        case IR::Cond::VC: code.jnp(pass, code.T_NEAR); return;
+        default: break;  // EQ/NE/CS/CC/MI/PL/HI/LS: fall back to stored NZCV
         }
     }
 

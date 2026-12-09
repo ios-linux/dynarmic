@@ -197,24 +197,40 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
-static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, bool& host_flags_hold_nzcv) {
+static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, EmitX64::HostFlagsMode& host_flags_mode) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const IR::Cond cond = args[0].GetImmediateCond();
     const auto dop1 = ctx.GetDirectOps(inst).op1;
-    // x86Sim Inv 171 (F1-P0-1) + Inv 174 (J2): reuse live RFLAGS from preceding SetNZCV(GetNZCVFromOp)
-    // and support DirectOp (pinned reg / [r15+off]) for then_ (`args[1]`).
+    // x86Sim Inv 171 (F1-P0-1) + Inv 174 (J2) + Inv 175 (K2): reuse live RFLAGS from preceding
+    // SetNZCV(GetNZCVFromOp) or SetNZCV(FPCompare32/64) and support DirectOp for then_ (`args[1]`).
     const bool then_is_imm0 = (dop1.kind == EmitContext::DirectOpKind::None) && args[1].IsImmediate() && args[1].GetImmediateU64() == 0;
-    const bool use_live_flags = host_flags_hold_nzcv
+    const bool no_zero_imm = !then_is_imm0 && !(args[2].IsImmediate() && args[2].GetImmediateU64() == 0);
+    const bool use_live_int = host_flags_mode == EmitX64::HostFlagsMode::IntegerNZCV
         && cond != IR::Cond::HI && cond != IR::Cond::LS
         && cond != IR::Cond::AL && cond != IR::Cond::NV
-        && !then_is_imm0
-        && !(args[2].IsImmediate() && args[2].GetImmediateU64() == 0);
+        && no_zero_imm;
+    const bool use_live_fp = host_flags_mode == EmitX64::HostFlagsMode::FloatCompare
+        && EmitX64::IsFloatCompareLiveCond(cond)
+        && no_zero_imm;
+    const bool use_live_flags = use_live_int || use_live_fp;
     const Xbyak::Reg32 nzcv = use_live_flags ? Xbyak::Reg32{0} : ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32();
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(args[2]).changeBit(bitsize);
 
     auto emit_cmov_with = [&](const Xbyak::Operand& then_op) {
-        if (!use_live_flags) {
-            host_flags_hold_nzcv = false;
+        if (use_live_fp) {
+            switch (cond) {
+            case IR::Cond::GT: code.cmova(else_, then_op); break;
+            case IR::Cond::LE: code.cmovbe(else_, then_op); break;
+            case IR::Cond::GE: code.cmovae(else_, then_op); break;
+            case IR::Cond::LT: code.cmovb(else_, then_op); break;
+            case IR::Cond::VS: code.cmovp(else_, then_op); break;
+            case IR::Cond::VC: code.cmovnp(else_, then_op); break;
+            default: ASSERT_MSG(false, "Invalid live FP cond {}", static_cast<size_t>(cond));
+            }
+            return;
+        }
+        if (!use_live_int) {
+            host_flags_mode = EmitX64::HostFlagsMode::None;
             if (nzcv_pinned) {
                 code.mov(nzcv, *nzcv_pinned);
             } else {
@@ -257,15 +273,15 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
 }
 
 void EmitX64::EmitConditionalSelect32(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv);
+    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_mode);
 }
 
 void EmitX64::EmitConditionalSelect64(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_hold_nzcv);
+    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_mode);
 }
 
 void EmitX64::EmitConditionalSelectNZCV(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv);
+    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_mode);
 }
 
 static void EmitExtractRegister(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit_size) {
