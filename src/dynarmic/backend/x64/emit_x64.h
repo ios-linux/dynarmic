@@ -68,6 +68,19 @@ struct EmitContext {
     IR::Block& block;
 
     std::vector<std::function<void()>> deferred_emits;
+
+    // x86Sim Inv 169: folded [base + disp32] displacements for unchecked fastmem loads/stores.
+    tsl::robin_map<const IR::Inst*, s32> mem_disps;
+    s32 GetMemDisp(const IR::Inst* inst) const {
+        if (mem_disps.empty()) {
+            return 0;
+        }
+        const auto it = mem_disps.find(inst);
+        return it != mem_disps.end() ? it->second : 0;
+    }
+    void SetMemDisp(const IR::Inst* inst, s32 disp) {
+        mem_disps.insert_or_assign(inst, disp);
+    }
 };
 
 using SharedLabel = std::shared_ptr<Xbyak::Label>;

@@ -320,7 +320,9 @@ protected:
     tsl::robin_map<u64, DoNotFastmemMarker> fastmem_recompile_markers;
     std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
+    static constexpr std::ptrdiff_t kFastmemDispOffset = JSO(fastmem_disp);
     FakeCall FastmemCallback(u64 rip);
+    void FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);

@@ -156,6 +156,47 @@ void SigHandler::RemoveCodeBlock(u64 host_pc) {
     PublishRanges(code_block_infos);
 }
 
+#if defined(MCL_ARCHITECTURE_X86_64)
+// x86Sim Inv 169: decode signed memory displacement from a faulting x86-64 fastmem instruction
+// (mov/movzx/movups/xchg/lock cmpxchg/xadd [base + disp8/disp32]). Zero-overhead on the hot path.
+static s64 DecodeX64MemDisp(const u8* p) {
+    for (int i = 0; i < 4; i++) {
+        const u8 b = *p;
+        if (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 ||
+            b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36 || b == 0x64 || b == 0x65) {
+            p++;
+        } else {
+            break;
+        }
+    }
+    if ((*p & 0xF0) == 0x40) {
+        p++;
+    }
+    const u8 op = *p++;
+    if (op == 0x0F) {
+        const u8 op2 = *p++;
+        if (op2 == 0x38 || op2 == 0x3A) {
+            p++;
+        }
+    }
+    const u8 modrm = *p++;
+    const u8 mod = modrm >> 6;
+    const u8 rm = modrm & 7;
+    if (mod != 3 && rm == 4) {
+        p++;  // SIB
+    }
+    if (mod == 1) {
+        return static_cast<s64>(static_cast<s8>(*p));
+    }
+    if (mod == 2) {
+        s32 d = 0;
+        std::memcpy(&d, p, sizeof(d));
+        return static_cast<s64>(d);
+    }
+    return 0;
+}
+#endif
+
 void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
     ASSERT(sig == SIGSEGV || sig == SIGBUS);
 
@@ -171,18 +212,23 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
 #    if defined(__APPLE__)
 #        define CTX_RIP (mctx->__ss.__rip)
 #        define CTX_RSP (mctx->__ss.__rsp)
+#        define CTX_R15 (mctx->__ss.__r15)
 #    elif defined(__linux__)
 #        define CTX_RIP (mctx.gregs[REG_RIP])
 #        define CTX_RSP (mctx.gregs[REG_RSP])
+#        define CTX_R15 (mctx.gregs[REG_R15])
 #    elif defined(__FreeBSD__)
 #        define CTX_RIP (mctx.mc_rip)
 #        define CTX_RSP (mctx.mc_rsp)
+#        define CTX_R15 (mctx.mc_r15)
 #    elif defined(__NetBSD__)
 #        define CTX_RIP (mctx.__gregs[_REG_RIP])
 #        define CTX_RSP (mctx.__gregs[_REG_RSP])
+#        define CTX_R15 (mctx.__gregs[_REG_R15])
 #    elif defined(__OpenBSD__)
 #        define CTX_RIP (ucontext->sc_rip)
 #        define CTX_RSP (ucontext->sc_rsp)
+#        define CTX_R15 (ucontext->sc_r15)
 #    else
 #        error "Unknown platform"
 #    endif
@@ -193,6 +239,11 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         const auto iter = sig_handler->FindCodeBlockInfo(CTX_RIP);
         if (iter != sig_handler->code_block_infos.end()) {
             FakeCall fc = iter->cb(CTX_RIP);
+
+            if (fc.write_r15_disp) {
+                const s64 disp = DecodeX64MemDisp(reinterpret_cast<const u8*>(CTX_RIP));
+                *reinterpret_cast<s64*>(static_cast<u64>(CTX_R15) + fc.r15_disp_offset) = disp;
+            }
 
             CTX_RSP -= sizeof(u64);
             *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;

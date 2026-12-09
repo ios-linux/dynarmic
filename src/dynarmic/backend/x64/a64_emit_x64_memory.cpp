@@ -153,6 +153,8 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                 }
+                code.add(code.ABI_PARAM2, qword[r15 + JSO(fastmem_disp)]);
+                code.mov(qword[r15 + JSO(fastmem_disp)], 0);
                 if (ordered) {
                     code.mfence();
                 }
@@ -172,6 +174,8 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                 }
+                code.add(code.ABI_PARAM2, qword[r15 + JSO(fastmem_disp)]);
+                code.mov(qword[r15 + JSO(fastmem_disp)], 0);
                 if (value_idx != 1) {
                     code.movaps(xmm1, Xbyak::Xmm{value_idx});
                 }
@@ -220,6 +224,8 @@ void A64EmitX64::GenFastmemFallbacks() {
                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                         code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                     }
+                    code.add(code.ABI_PARAM2, qword[r15 + JSO(fastmem_disp)]);
+                    code.mov(qword[r15 + JSO(fastmem_disp)], 0);
                     if (ordered) {
                         code.mfence();
                     }
@@ -254,6 +260,8 @@ void A64EmitX64::GenFastmemFallbacks() {
                             code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                         }
                     }
+                    code.add(code.ABI_PARAM2, qword[r15 + JSO(fastmem_disp)]);
+                    code.mov(qword[r15 + JSO(fastmem_disp)], 0);
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
                     EmitPinnedStore();
                     callback.EmitCall(code);

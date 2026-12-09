@@ -104,6 +104,7 @@ protected:
     tsl::robin_map<u64, DoNotFastmemMarker> fastmem_recompile_markers;
     std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
+    static constexpr std::ptrdiff_t kFastmemDispOffset = 0;
     FakeCall FastmemCallback(u64 rip);
 
     // Memory access helpers
