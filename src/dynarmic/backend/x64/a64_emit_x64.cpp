@@ -524,7 +524,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     code.jmp(miss_path, Near);
 
     const bool populate_site_ic =
-        !is_super2 && InlineFastDispatch() && conf.shared_translations &&
+        InlineFastDispatch() && conf.shared_translations &&
         A64::LocationDescriptor{location}.FPCR().Value() == 0;
 
     code.L(hit_path);
@@ -2349,6 +2349,45 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             } else {
                 code.ReturnFromRunCode();
             }
+            break;
+        }
+        case HK::ObjcLoadWeakRetained: {
+            // x86Sim Inv 167: iOS 27.2 _objc_loadWeakRetained nil/tagged fast path.
+            // Verified prologue w[0] = `sub sp, sp, #0x60` (0xd10183ff); avoids saving/restoring
+            // 12 callee-saved registers when *location is nil (0) or tagged (< 0).
+            perf_name = "a64_inline_objc_load_weak_retained";
+            Xbyak::Label ret_zero, slow_path;
+            LoadGuestX(rdi, 0);
+            code.test(rdi, rdi);
+            code.jz(ret_zero, Near);
+            code.and_(rdi, qword[r15 + JSO(const_tbi_mask)]);
+            code.mov(rax, qword[rdi]);  // TSO-atomic 8-byte load of *location
+            code.test(rax, rax);
+            code.jg(slow_path, Near);   // non-nil, non-tagged object -> guest SideTable path
+            StoreGuestX(0, rax);        // nil (0) or tagged pointer (< 0)
+            emit_ret();
+            code.L(ret_zero);
+            code.xor_(eax, eax);
+            StoreGuestX(0, rax);
+            emit_ret();
+            code.L(slow_path);
+            code.sub(qword[r15 + JSO(sp)], u32(0x60));
+            emit_fallback(match.slow_pc);
+            break;
+        }
+        case HK::ObjcGetAssociatedObject: {
+            // x86Sim Inv 167: fail-closed nil-receiver fast path for _objc_getAssociatedObject.
+            // Verified prologue w[0] = `sub sp, sp, #0x30` (0xd100c3ff). (Never reads isa.has_assoc
+            // lock-free: objc4 sets has_assoc outside AssociationsManagerLock after map insert.)
+            perf_name = "a64_inline_objc_get_associated_object";
+            Xbyak::Label slow_path;
+            LoadGuestX(rdi, 0);
+            code.test(rdi, rdi);
+            code.jnz(slow_path, Near);
+            emit_ret();  // x0 is already 0
+            code.L(slow_path);
+            code.sub(qword[r15 + JSO(sp)], u32(0x30));
+            emit_fallback(match.slow_pc);
             break;
         }
         case HK::None:
@@ -4703,24 +4742,41 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
     code.ReturnFromRunCode();
 }
 
-void A64EmitX64::EmitObjcCallSiteIC(IR::LocationDescriptor initial_location) {
-    // x86Sim Inv 165: per-call-site monomorphic ObjC IC with a private indirect `jmp` (BTB entry)
-    // backed by L1D-resident A64JitState::objc_site_ic[256]. Validates cls, *(cls+0x10) cache_word,
-    // live bucket->sel, live bucket->imp, and *invalidate_gen_ptr — 100% swizzle, cache-erase, and
-    // JIT-invalidation safe, zero code patching, 100% shared-AOT persistable.
+void A64EmitX64::EmitObjcCallSiteIC(IR::LocationDescriptor initial_location, bool is_super2) {
+    // x86Sim Inv 165/167: per-call-site monomorphic ObjC IC with a private indirect `jmp` (BTB entry)
+    // backed by L1D-resident A64JitState::objc_site_ic[512] for both _objc_msgSend and
+    // _objc_msgSendSuper2. Validates cls, *(cls+0x10) cache_word, live bucket->sel, live
+    // bucket->imp, and *invalidate_gen_ptr — 100% swizzle, cache-erase, and JIT-invalidation safe,
+    // zero code patching, 100% shared-AOT persistable.
     const u64 caller_pc = A64::LocationDescriptor{initial_location}.PC();
-    const u32 site_idx = static_cast<u32>(((caller_pc >> 2) ^ (caller_pc >> 10)) & (A64JitState::ObjcSiteICSize - 1));
+    const u32 site_idx = static_cast<u32>(((caller_pc >> 2) ^ (caller_pc >> 11)) & (A64JitState::ObjcSiteICSize - 1));
     const std::ptrdiff_t ic_off = JSO(objc_site_ic) + static_cast<std::ptrdiff_t>(site_idx * sizeof(A64JitState::ObjcSiteICEntry));
     constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
-    Xbyak::Label ic_miss;
+    Xbyak::Label ic_miss, nil_fast_ret;
 
-    LoadGuestX(rax, 0);                                      // x0 = obj (respects pinned_regs!)
-    code.test(rax, rax);
-    code.jle(ic_miss, Near);                                 // nil or tagged -> shared stub
-    code.and_(rax, qword[r15 + JSO(const_tbi_mask)]);
-    code.mov(rdx, qword[rax]);                               // raw isa
-    code.and_(rdx, qword[r15 + JSO(const_msgsend_isa_mask)]);
-    code.jz(ic_miss, Near);                                  // null cls guard
+    if (is_super2) {
+        LoadGuestX(rax, 0);                                  // x0 = struct objc_super*
+        code.test(rax, rax);
+        code.jz(ic_miss, Near);
+        code.and_(rax, qword[r15 + JSO(const_tbi_mask)]);
+        code.mov(r9, qword[rax]);                            // super->receiver (stored only on IC hit!)
+        code.mov(rdx, qword[rax + 8]);                       // cur_cls = super->super_class
+        code.test(rdx, rdx);
+        code.jz(ic_miss, Near);
+        code.and_(rdx, qword[r15 + JSO(const_tbi_mask)]);
+        code.mov(rdx, qword[rdx + 8]);                       // super_cls = cur_cls->superclass
+        code.test(rdx, rdx);
+        code.jz(ic_miss, Near);
+    } else {
+        LoadGuestX(rax, 0);                                  // x0 = obj (respects pinned_regs!)
+        code.test(rax, rax);
+        code.jz(nil_fast_ret, Near);                         // nil -> fast return without IC eviction!
+        code.js(ic_miss, Near);                              // tagged -> shared stub
+        code.and_(rax, qword[r15 + JSO(const_tbi_mask)]);
+        code.mov(rdx, qword[rax]);                           // raw isa
+        code.and_(rdx, qword[r15 + JSO(const_msgsend_isa_mask)]);
+        code.jz(ic_miss, Near);                              // null cls guard
+    }
     code.cmp(rdx, qword[r15 + ic_off + offsetof(A64JitState::ObjcSiteICEntry, cls)]);
     code.jne(ic_miss, Near);
     code.mov(rax, qword[rdx + 0x10]);                        // live *(cls + 0x10)
@@ -4737,9 +4793,31 @@ void A64EmitX64::EmitObjcCallSiteIC(IR::LocationDescriptor initial_location) {
     code.mov(rcx, qword[rcx]);
     code.cmp(rcx, qword[r15 + JSO(objc_imp_gen)]);
     code.jne(ic_miss, Near);                                 // catches JIT invalidation
+    if (is_super2) {
+        StoreGuestX(0, r9);                                  // x0 = super->receiver
+    }
     code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
     code.mov(rax, qword[r15 + ic_off + offsetof(A64JitState::ObjcSiteICEntry, host_ep)]);
     code.jmp(rax);                                           // call-site private BTB jump!
+
+    if (!is_super2) {
+        code.L(nil_fast_ret);
+        // Match Apple nil msgSend: x0=0, x1=0, v0..v3=0, return to LR (rax is already 0)
+        StoreGuestX(0, rax);
+        StoreGuestX(1, rax);
+        code.pxor(xmm0, xmm0);
+        for (size_t i = 0; i < 4; i++) {
+            code.movups(xword[r15 + JSO(vec) + sizeof(u64) * 2 * i], xmm0);
+        }
+        LoadGuestX(rax, 30);
+        code.mov(qword[r15 + JSO(pc)], rax);
+        code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
+        if (conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
+            code.jmp(terminal_handler_pop_rsb_hint);
+        } else {
+            code.jmp(terminal_handler_fast_dispatch_hint);
+        }
+    }
 
     code.L(ic_miss);
     code.mov(dword[r15 + JSO(objc_site_miss_idx)], site_idx);
@@ -4762,16 +4840,18 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
         return;
     }
 
+    const u64 target_pc = A64::LocationDescriptor{terminal.next}.PC();
+    const bool is_msgsend = conf.inline_objc_msgsend != 0 && target_pc == conf.inline_objc_msgsend;
+    const bool is_super2 = conf.inline_objc_msgsend_super2 != 0 && target_pc == conf.inline_objc_msgsend_super2;
     const bool use_objc_ic =
-        !conf.enable_cycle_counting && conf.inline_objc_msgsend != 0 && conf.shared_translations &&
+        !conf.enable_cycle_counting && (is_msgsend || is_super2) && conf.shared_translations &&
         InlineFastDispatch() && !conf.inline_objc_hit_counter && !conf.inline_objc_miss_counter &&
-        A64::LocationDescriptor{terminal.next}.PC() == conf.inline_objc_msgsend &&
         A64::LocationDescriptor{terminal.next}.FPCR().Value() == 0;
     if (use_objc_ic) {
         Xbyak::Label halt_exit;
         code.cmp(dword[r15 + JSO(halt_reason)], 0);
         code.jne(halt_exit, Xbyak::CodeGenerator::T_NEAR);
-        EmitObjcCallSiteIC(initial_location);
+        EmitObjcCallSiteIC(initial_location, is_super2);
         if (conf.shared_translations) {
             code.align(8);
         }
@@ -4827,11 +4907,13 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
         return;
     }
 
-    if (conf.inline_objc_msgsend != 0 && conf.shared_translations && InlineFastDispatch() &&
+    const u64 target_pc = A64::LocationDescriptor{terminal.next}.PC();
+    const bool is_msgsend = conf.inline_objc_msgsend != 0 && target_pc == conf.inline_objc_msgsend;
+    const bool is_super2 = conf.inline_objc_msgsend_super2 != 0 && target_pc == conf.inline_objc_msgsend_super2;
+    if ((is_msgsend || is_super2) && conf.shared_translations && InlineFastDispatch() &&
         !conf.inline_objc_hit_counter && !conf.inline_objc_miss_counter &&
-        A64::LocationDescriptor{terminal.next}.PC() == conf.inline_objc_msgsend &&
         A64::LocationDescriptor{terminal.next}.FPCR().Value() == 0) {
-        EmitObjcCallSiteIC(initial_location);
+        EmitObjcCallSiteIC(initial_location, is_super2);
     }
 
     if (conf.shared_translations) {
