@@ -87,6 +87,12 @@ struct A64JitState {
     // the code: TPIDR_EL0/TPIDRRO_EL0 locations and this thread's exclusive monitor slots.
     std::uint64_t* tpidr_el0_ptr = nullptr;
     const std::uint64_t* tpidrro_el0_ptr = nullptr;
+    // x86Sim Inv 169: direct cached value of *tpidrro_el0_ptr (immutable per GuestThread) so
+    // GetTPIDRRO and inline ARC/mutex/TLV stubs use 1 load instead of a 2-load pointer chase.
+    std::uint64_t tpidrro_el0_val = 0;
+    // x86Sim Inv 169: signed displacement decoded by SigAction on a folded fastmem [base + disp32]
+    // fault; added to vaddr and immediately zeroed inside GenFastmemFallbacks.
+    s64 fastmem_disp = 0;
     void* excl_address_ptr = nullptr;
     void* excl_value_ptr = nullptr;
     // Shared across threads of one process; still live in JitState so persisted blocks load them

@@ -252,6 +252,125 @@ std::string A64EmitX64::BlockCountHistogram() {
     return s;
 }
 
+void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block) {
+    if (!FastmemUnchecked(conf) || ctx.checked_memory || conf.check_halt_on_memory_access || !exception_handler.SupportsFastmem()) {
+        return;
+    }
+
+    auto is_foldable_mem = [&](IR::Inst* inst) -> bool {
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::A64ReadMemory8:
+        case IR::Opcode::A64ReadMemory16:
+        case IR::Opcode::A64ReadMemory32:
+        case IR::Opcode::A64ReadMemory64:
+        case IR::Opcode::A64ReadMemory128:
+        case IR::Opcode::A64WriteMemory8:
+        case IR::Opcode::A64WriteMemory16:
+        case IR::Opcode::A64WriteMemory32:
+        case IR::Opcode::A64WriteMemory64:
+        case IR::Opcode::A64WriteMemory128:
+            break;
+        default:
+            return false;
+        }
+        return !inst->GetArg(1).IsImmediate() && ShouldFastmem(ctx, inst).has_value();
+    };
+
+    auto match_offset = [](IR::Inst* inst) -> std::optional<std::pair<IR::Inst*, s64>> {
+        if (inst->HasAssociatedPseudoOperation()) {
+            return std::nullopt;
+        }
+        const auto op = inst->GetOpcode();
+        if (op == IR::Opcode::Add64) {
+            if (!inst->GetArg(2).IsImmediate() || inst->GetArg(2).GetU1()) {
+                return std::nullopt;
+            }
+            const auto a0 = inst->GetArg(0);
+            const auto a1 = inst->GetArg(1);
+            if (!a0.IsImmediate() && a1.IsImmediate()) {
+                const s64 d = static_cast<s64>(a1.GetU64());
+                if (d >= -0x7FFFFFFFLL && d <= 0x7FFFFFFFLL) {
+                    return std::make_pair(a0.GetInst(), d);
+                }
+            } else if (a0.IsImmediate() && !a1.IsImmediate()) {
+                const s64 d = static_cast<s64>(a0.GetU64());
+                if (d >= -0x7FFFFFFFLL && d <= 0x7FFFFFFFLL) {
+                    return std::make_pair(a1.GetInst(), d);
+                }
+            }
+        } else if (op == IR::Opcode::Sub64) {
+            if (!inst->GetArg(2).IsImmediate() || !inst->GetArg(2).GetU1()) {
+                return std::nullopt;
+            }
+            const auto a0 = inst->GetArg(0);
+            const auto a1 = inst->GetArg(1);
+            if (!a0.IsImmediate() && a1.IsImmediate()) {
+                const s64 d = static_cast<s64>(a1.GetU64());
+                if (d >= -0x7FFFFFFFLL && d <= 0x7FFFFFFFLL) {
+                    return std::make_pair(a0.GetInst(), -d);
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    tsl::robin_map<IR::Inst*, size_t> foldable_uses;
+    tsl::robin_set<IR::Inst*> can_erase;
+    std::vector<IR::Inst*> erase_order;
+    for (auto it = block.rbegin(); it != block.rend(); ++it) {
+        IR::Inst* inst = &*it;
+        if (is_foldable_mem(inst)) {
+            IR::Inst* addr = inst->GetArg(1).GetInst();
+            if (match_offset(addr).has_value()) {
+                foldable_uses[addr]++;
+            }
+        } else if (const auto m = match_offset(inst); m.has_value()) {
+            const auto fit = foldable_uses.find(inst);
+            if (fit != foldable_uses.end() && fit->second == inst->UseCount() && inst->UseCount() > 0) {
+                can_erase.insert(inst);
+                erase_order.push_back(inst);
+                if (match_offset(m->first).has_value()) {
+                    foldable_uses[m->first]++;
+                }
+            }
+        }
+    }
+    if (erase_order.empty()) {
+        return;
+    }
+
+    for (auto& inst_ref : block) {
+        IR::Inst* inst = &inst_ref;
+        if (!is_foldable_mem(inst)) {
+            continue;
+        }
+        IR::Inst* cur = inst->GetArg(1).GetInst();
+        s64 total_disp = 0;
+        while (can_erase.count(cur)) {
+            const auto m = match_offset(cur);
+            if (!m.has_value()) {
+                break;
+            }
+            const s64 next_disp = total_disp + m->second;
+            if (next_disp < -0x7FFFFFFFLL || next_disp > 0x7FFFFFFFLL) {
+                break;
+            }
+            cur = m->first;
+            total_disp = next_disp;
+        }
+        if (cur != inst->GetArg(1).GetInst()) {
+            inst->SetArg(1, IR::Value{cur});
+            ctx.SetMemDisp(inst, static_cast<s32>(total_disp));
+        }
+    }
+
+    for (IR::Inst* inst : erase_order) {
+        if (!inst->HasUses()) {
+            ctx.EraseInstruction(inst);
+        }
+    }
+}
+
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
@@ -328,6 +447,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     }
 
     ASSERT(block.GetCondition() == IR::Cond::AL);
+
+    // x86Sim Inv 169: fold [base + disp32] into unchecked fastmem loads/stores before emitting.
+    FoldFastmemDisplacements(ctx, block);
 
     host_flags_hold_nzcv = false;
     IR::Inst* prev_inst = nullptr;
@@ -804,8 +926,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
 
     auto emit_load_tsd = [&](const Xbyak::Reg64& dst) {
         if (conf.shared_translations) {
-            code.mov(dst, qword[r15 + JSO(tpidrro_el0_ptr)]);
-            code.mov(dst, qword[dst]);
+            code.mov(dst, qword[r15 + JSO(tpidrro_el0_val)]);
         } else if (conf.tpidrro_el0) {
             code.mov(dst, u64(conf.tpidrro_el0));
             code.mov(dst, qword[dst]);
@@ -2371,7 +2492,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             StoreGuestX(0, rax);
             emit_ret();
             code.L(slow_path);
-            code.sub(qword[r15 + JSO(sp)], u32(0x60));
+            if (const auto p = PinnedHost(31)) {
+                code.sub(*p, u32(0x60));
+            } else {
+                code.sub(qword[r15 + JSO(sp)], u32(0x60));
+            }
             emit_fallback(match.slow_pc);
             break;
         }
@@ -2386,7 +2511,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCArc(IR::LocationDescriptor
             code.jnz(slow_path, Near);
             emit_ret();  // x0 is already 0
             code.L(slow_path);
-            code.sub(qword[r15 + JSO(sp)], u32(0x30));
+            if (const auto p = PinnedHost(31)) {
+                code.sub(*p, u32(0x30));
+            } else {
+                code.sub(qword[r15 + JSO(sp)], u32(0x30));
+            }
             emit_fallback(match.slow_pc);
             break;
         }
@@ -4636,7 +4765,10 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
 }
 
 void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext&, IR::Inst*) {
-    code.mfence();
+    // x86Sim Inv 169: lock add dword[rsp], 0 is a full x86-64 Store-Load memory barrier on a
+    // thread-private L1D-hot stack slot (~2x faster than mfence on Xeon & Zen 3).
+    code.lock();
+    code.add(dword[rsp], 0);
 }
 
 void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, IR::Inst*) {
@@ -4695,8 +4827,7 @@ void A64EmitX64::EmitA64GetTPIDR(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64GetTPIDRRO(A64EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
     if (conf.shared_translations) {
-        code.mov(result, qword[r15 + JSO(tpidrro_el0_ptr)]);
-        code.mov(result, qword[result]);
+        code.mov(result, qword[r15 + JSO(tpidrro_el0_val)]);
     } else if (conf.tpidrro_el0) {
         code.mov(result, u64(conf.tpidrro_el0));
         code.mov(result, qword[result]);

@@ -243,6 +243,7 @@ public:
         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
         jit_state.tpidr_el0_ptr = thread_conf.tpidr_el0;
         jit_state.tpidrro_el0_ptr = thread_conf.tpidrro_el0;
+        jit_state.tpidrro_el0_val = thread_conf.tpidrro_el0 ? *thread_conf.tpidrro_el0 : 0;
         jit_state.dyld_main_sdk_ptr = conf.dyld_main_sdk_ptr;
         if (conf.global_monitor) {
             jit_state.excl_address_ptr = GetExclusiveMonitorAddressPointer(conf.global_monitor, thread_conf.processor_id);
@@ -299,6 +300,9 @@ public:
             jit_state.objc_imp_gen = rsb_invalidate_gen;
         }
         jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
+        if (jit_state.tpidrro_el0_ptr) {
+            jit_state.tpidrro_el0_val = *jit_state.tpidrro_el0_ptr;
+        }
 
         is_executing = true;
         ++run_depth;
@@ -397,6 +401,8 @@ public:
         A64JitState fresh{};
         fresh.tpidr_el0_ptr = jit_state.tpidr_el0_ptr;
         fresh.tpidrro_el0_ptr = jit_state.tpidrro_el0_ptr;
+        fresh.tpidrro_el0_val = jit_state.tpidrro_el0_val;
+        fresh.dyld_main_sdk_ptr = jit_state.dyld_main_sdk_ptr;
         fresh.excl_address_ptr = jit_state.excl_address_ptr;
         fresh.excl_value_ptr = jit_state.excl_value_ptr;
         fresh.excl_lock_ptr = jit_state.excl_lock_ptr;

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <mcl/macro/architecture.hpp>
+
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
 
 namespace Dynarmic::A64 {
@@ -88,7 +90,16 @@ bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
     return true;
 }
 
-bool TranslatorVisitor::DMB(Imm<4> /*CRm*/) {
+bool TranslatorVisitor::DMB(Imm<4> CRm) {
+#if defined(MCL_ARCHITECTURE_X86_64)
+    // x86Sim Inv 169: x86-64 TSO guarantees Load-Load, Load-Store (*LD: CRm[1:0] == 0b01) and
+    // Store-Store (*ST: CRm[1:0] == 0b10) ordering natively. Only full barriers (*SY/ISH/OSH/NSH:
+    // CRm[1:0] == 0b11 or reserved 0b00) need Store-Load ordering.
+    const u32 access_type = CRm.ZeroExtend<u32>() & 3u;
+    if (access_type == 1u || access_type == 2u) {
+        return true;
+    }
+#endif
     ir.DataMemoryBarrier();
     return true;
 }

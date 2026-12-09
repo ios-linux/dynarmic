@@ -40,6 +40,8 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
     FakeCall result{
         .call_rip = iter->callback,
         .ret_rip = iter->resume_rip,
+        .write_r15_disp = (kFastmemDispOffset != 0),
+        .r15_disp_offset = kFastmemDispOffset,
     };
 
     if (const auto mit = fastmem_recompile_markers.find(rip_); mit != fastmem_recompile_markers.end()) {
@@ -97,7 +99,10 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     if (fastmem_marker) {
         // Use fastmem
         bool require_abort_handling = false;
-        const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        if (const s32 disp = ctx.GetMemDisp(inst); disp != 0) {
+            src_ptr = disp > 0 ? src_ptr + static_cast<size_t>(disp) : src_ptr - static_cast<size_t>(-static_cast<s64>(disp));
+        }
 
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
@@ -199,7 +204,10 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     if (fastmem_marker) {
         // Use fastmem
         bool require_abort_handling = false;
-        const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+        if (const s32 disp = ctx.GetMemDisp(inst); disp != 0) {
+            dest_ptr = disp > 0 ? dest_ptr + static_cast<size_t>(disp) : dest_ptr - static_cast<size_t>(-static_cast<s64>(disp));
+        }
 
         const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
 
