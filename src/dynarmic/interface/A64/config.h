@@ -399,6 +399,7 @@ struct UserConfig {
         ObjcOptSelf = 28,
         PlatformMemset = 29,
         PlatformStrlen = 30,
+        DyldProgSdkAtLeast = 31,
     };
     struct InlineHookEntry {
         std::uint64_t entry_pc = 0;
@@ -407,6 +408,8 @@ struct UserConfig {
     };
     const InlineHookEntry* inline_hooks = nullptr;
     const std::size_t* inline_hook_count = nullptr;
+    /// x86Sim Inv 165: pointer to process-global packed (u64(sdk) << 32) | base_platform for DyldProgSdkAtLeast.
+    const std::uint64_t* dyld_main_sdk_ptr = nullptr;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

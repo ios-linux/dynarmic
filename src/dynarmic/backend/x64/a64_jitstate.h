@@ -108,17 +108,48 @@ struct A64JitState {
     // that block code inlines (shared image code cannot embed it)
     std::uint32_t fd_mask = 0;
 
+    // x86Sim Inv 165: read-only L1D mask constants for fused x86-64 memory operands in inline ObjC/ARC
+    // stubs, plus process-global packed main SDK info pointer for DyldProgSdkAtLeast (shared-AOT safe).
+    const std::uint64_t* dyld_main_sdk_ptr = nullptr;
+    std::uint64_t const_tbi_mask = 0x00FFFFFFFFFFFFFFull;
+    std::uint64_t const_msgsend_isa_mask = 0x007FFFFFFFFFFFF8ull;
+    std::uint64_t const_arc_isa_mask = 0x00007FFFFFFFFFF8ull;
+    std::uint64_t const_buckets_mask = 0x0000FFFFFFFFFFFFull;
+    std::uint64_t const_rc_one = 0x0100000000000000ull;
+
     // x86Sim Inv 164: L1D-resident per-thread 128-entry (2 KiB) direct-mapped IMP cache for
     // EmitInlineObjCMsgSend. Avoids L2/L3-missing 8 MiB shared FastDispatchTable lookups during
     // ObjC-heavy UIKit/CoreAutoLayout bursts. Validated against *invalidate_gen_ptr like RSB.
     static constexpr size_t ObjcImpCacheSize = 128;  // MUST be a power of 2.
     std::uint64_t objc_imp_gen = 0;
     alignas(16) std::array<std::uint64_t, ObjcImpCacheSize * 2> objc_imp_cache{};
+
+    // x86Sim Inv 165: per-thread L1D-resident 256-entry (16 KiB) monomorphic call-site IC for
+    // direct BL _objc_msgSend sites. Each call site gets its own x86-64 indirect `jmp` (private BTB
+    // entry) and validates cls, *(cls+0x10) cache_word, live bucket->sel, live bucket->imp, and
+    // *invalidate_gen_ptr (100% swizzle, cache-erase, and JIT-invalidation safe; zero code patching).
+    static constexpr size_t ObjcSiteICSize = 256;  // MUST be a power of 2.
+    struct alignas(64) ObjcSiteICEntry {
+        std::uint64_t cls = 0;         // [0]  *(obj & kTbi) & kIsaMask (non-zero when valid)
+        std::uint64_t cache_word = 0;  // [8]  *(cls + 0x10) (buckets_ptr | (mask << 48))
+        std::uint64_t bucket_ptr = 0;  // [16] exact pointer to matching bucket in buckets
+        std::uint64_t stored_imp = 0;  // [24] raw bucket->imp (imp ^ cls)
+        std::uint64_t host_ep = 0;     // [32] translated x86-64 entrypoint of IMP (under objc_imp_gen)
+    };
+    static_assert(sizeof(ObjcSiteICEntry) == 64);
+    std::int32_t objc_site_miss_idx = -1;
+    alignas(64) std::array<ObjcSiteICEntry, ObjcSiteICSize> objc_site_ic{};
+
     void ResetObjcImpCache() {
         for (size_t i = 0; i < ObjcImpCacheSize; i++) {
             objc_imp_cache[i * 2] = 0xFFFFFFFFFFFFFFFFull;
             objc_imp_cache[i * 2 + 1] = 0;
         }
+        for (auto& e : objc_site_ic) {
+            e.cls = 0;
+            e.host_ep = 0;
+        }
+        objc_site_miss_idx = -1;
     }
 };
 
