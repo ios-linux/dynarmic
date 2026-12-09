@@ -340,6 +340,7 @@ protected:
     // Terminal instruction emitters
     // x86Sim: a side exit's taken path (EmitA64SideExitIf/IfBit)
     void EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target);
+    void EmitObjcCallSiteIC(IR::LocationDescriptor initial_location);
     bool side_exit_zf_is_bit = false;  // the IsZero emitted right before left ZF = the side exit's bit
     void EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::ReturnToDispatch terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
