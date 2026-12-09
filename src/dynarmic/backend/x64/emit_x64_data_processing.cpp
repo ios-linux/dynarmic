@@ -974,26 +974,36 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     auto& carry_in = args[2];
+    const auto dops = ctx.GetDirectOps(inst);
 
     // Consider using LEA.
     if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && !carry_in.GetImmediateU1()) {
-        if (args[1].IsImmediate() && args[1].FitsInImmediateS32()) {
-            const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
+        const bool op1_is_direct = dops.op1.kind != EmitContext::DirectOpKind::None;
+        if (!op1_is_direct && args[1].IsImmediate() && args[1].FitsInImmediateS32()) {
+            const Xbyak::Reg op1 = dops.op0.kind == EmitContext::DirectOpKind::Pinned
+                ? dops.op0.pinned_reg.changeBit(bitsize)
+                : ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
             const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
 
             code.lea(result, code.ptr[op1 + args[1].GetImmediateS32()]);
 
             ctx.reg_alloc.DefineValue(inst, result);
-        } else {
-            const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
-            const Xbyak::Reg op2 = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
+            return;
+        }
+        if (dops.op1.kind != EmitContext::DirectOpKind::GuestMem) {
+            const Xbyak::Reg op1 = dops.op0.kind == EmitContext::DirectOpKind::Pinned
+                ? dops.op0.pinned_reg.changeBit(bitsize)
+                : ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
+            const Xbyak::Reg op2 = dops.op1.kind == EmitContext::DirectOpKind::Pinned
+                ? dops.op1.pinned_reg.changeBit(bitsize)
+                : ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
             const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
 
             code.lea(result, code.ptr[op1 + op2]);
 
             ctx.reg_alloc.DefineValue(inst, result);
+            return;
         }
-        return;
     }
 
     const Xbyak::Reg64 nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
@@ -1001,8 +1011,33 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     const Xbyak::Reg8 carry = DoCarry(ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr().cvt8() : Xbyak::Reg8{-1};
 
-    if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    auto emit_add_op = [&](const Xbyak::Operand& op_arg) {
+        if (carry_in.IsImmediate()) {
+            if (carry_in.GetImmediateU1()) {
+                code.stc();
+                code.adc(result, op_arg);
+            } else {
+                code.add(result, op_arg);
+            }
+        } else {
+            code.bt(carry.cvt32(), 0);
+            code.adc(result, op_arg);
+        }
+    };
+
+    const bool fits_imm = dops.op1.kind == EmitContext::DirectOpKind::None
+        && args[1].IsImmediate()
+        && (bitsize == 32 ? args[1].GetType() == IR::Type::U32 : args[1].FitsInImmediateS32());
+    if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+        emit_add_op(dops.op1.pinned_reg.changeBit(bitsize));
+    } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+        if (bitsize == 64) {
+            emit_add_op(code.qword[code.r15 + dops.op1.guest_r15_off]);
+        } else {
+            emit_add_op(code.dword[code.r15 + dops.op1.guest_r15_off]);
+        }
+    } else if (fits_imm) {
+        const u32 op_arg = bitsize == 32 ? args[1].GetImmediateU32() : static_cast<u32>(args[1].GetImmediateS32());
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.stc();
@@ -1017,17 +1052,7 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     } else {
         OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
         op_arg.setBit(bitsize);
-        if (carry_in.IsImmediate()) {
-            if (carry_in.GetImmediateU1()) {
-                code.stc();
-                code.adc(result, *op_arg);
-            } else {
-                code.add(result, *op_arg);
-            }
-        } else {
-            code.bt(carry.cvt32(), 0);
-            code.adc(result, *op_arg);
-        }
+        emit_add_op(*op_arg);
     }
 
     if (nzcv_inst) {
@@ -1062,11 +1087,16 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     auto& carry_in = args[2];
+    const auto dops = ctx.GetDirectOps(inst);
     const bool is_cmp = inst->UseCount() == size_t(!!carry_inst + !!overflow_inst + !!nzcv_inst) && carry_in.IsImmediate() && carry_in.GetImmediateU1();
 
     // Consider using LEA.
-    if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && carry_in.GetImmediateU1() && args[1].IsImmediate() && args[1].FitsInImmediateS32() && args[1].GetImmediateS32() != 0xffff'ffff'8000'0000) {
-        const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
+    if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && carry_in.GetImmediateU1()
+        && dops.op1.kind == EmitContext::DirectOpKind::None
+        && args[1].IsImmediate() && args[1].FitsInImmediateS32() && args[1].GetImmediateS32() != 0xffff'ffff'8000'0000) {
+        const Xbyak::Reg op1 = dops.op0.kind == EmitContext::DirectOpKind::Pinned
+            ? dops.op0.pinned_reg.changeBit(bitsize)
+            : ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
         const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
 
         code.lea(result, code.ptr[op1 - args[1].GetImmediateS32()]);
@@ -1076,25 +1106,59 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     }
 
     const Xbyak::Reg64 nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
-    const Xbyak::Reg result = (is_cmp ? ctx.reg_alloc.UseGpr(args[0]) : ctx.reg_alloc.UseScratchGpr(args[0])).changeBit(bitsize);
+    const bool cmp_direct_op0 = is_cmp && dops.op0.kind != EmitContext::DirectOpKind::None;
+    const Xbyak::Reg result = cmp_direct_op0
+        ? Xbyak::Reg64{0}.changeBit(bitsize)
+        : (is_cmp ? ctx.reg_alloc.UseGpr(args[0]) : ctx.reg_alloc.UseScratchGpr(args[0])).changeBit(bitsize);
     const Xbyak::Reg8 carry = DoCarry(ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr().cvt8() : Xbyak::Reg8{-1};
 
     // Note that x64 CF is inverse of what the ARM carry flag is here.
 
     bool invert_output_carry = true;
+    const bool fits_imm = dops.op1.kind == EmitContext::DirectOpKind::None
+        && args[1].IsImmediate()
+        && (bitsize == 32 ? args[1].GetType() == IR::Type::U32 : args[1].FitsInImmediateS32());
 
     if (is_cmp) {
-        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-            const u32 op_arg = args[1].GetImmediateU32();
-            code.cmp(result, op_arg);
+        auto emit_cmp_with_op0 = [&](const auto& lhs) {
+            if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+                code.cmp(lhs, dops.op1.pinned_reg.changeBit(bitsize));
+            } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+                if (bitsize == 64) {
+                    code.cmp(lhs, code.qword[code.r15 + dops.op1.guest_r15_off]);
+                } else {
+                    code.cmp(lhs, code.dword[code.r15 + dops.op1.guest_r15_off]);
+                }
+            } else if (fits_imm) {
+                const u32 op_arg = bitsize == 32 ? args[1].GetImmediateU32() : static_cast<u32>(args[1].GetImmediateS32());
+                code.cmp(lhs, op_arg);
+            } else {
+                OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
+                op_arg.setBit(bitsize);
+                code.cmp(lhs, *op_arg);
+            }
+        };
+        if (dops.op0.kind == EmitContext::DirectOpKind::Pinned) {
+            emit_cmp_with_op0(dops.op0.pinned_reg.changeBit(bitsize));
+        } else if (dops.op0.kind == EmitContext::DirectOpKind::GuestMem) {
+            const auto lhs_mem = bitsize == 64
+                ? code.qword[code.r15 + dops.op0.guest_r15_off]
+                : code.dword[code.r15 + dops.op0.guest_r15_off];
+            if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+                code.cmp(lhs_mem, dops.op1.pinned_reg.changeBit(bitsize));
+            } else if (fits_imm) {
+                const u32 op_arg = bitsize == 32 ? args[1].GetImmediateU32() : static_cast<u32>(args[1].GetImmediateS32());
+                code.cmp(lhs_mem, op_arg);
+            } else {
+                const Xbyak::Reg rhs = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
+                code.cmp(lhs_mem, rhs);
+            }
         } else {
-            OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-            op_arg.setBit(bitsize);
-            code.cmp(result, *op_arg);
+            emit_cmp_with_op0(result);
         }
-    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-        const u32 op_arg = args[1].GetImmediateU32();
+    } else if (fits_imm) {
+        const u32 op_arg = bitsize == 32 ? args[1].GetImmediateU32() : static_cast<u32>(args[1].GetImmediateS32());
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
                 code.sub(result, op_arg);
@@ -1108,19 +1172,32 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             invert_output_carry = false;
         }
     } else {
-        OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
-        op_arg.setBit(bitsize);
-        if (carry_in.IsImmediate()) {
-            if (carry_in.GetImmediateU1()) {
-                code.sub(result, *op_arg);
+        auto emit_sub_op = [&](const Xbyak::Operand& op_arg) {
+            if (carry_in.IsImmediate()) {
+                if (carry_in.GetImmediateU1()) {
+                    code.sub(result, op_arg);
+                } else {
+                    code.stc();
+                    code.sbb(result, op_arg);
+                }
             } else {
-                code.stc();
-                code.sbb(result, *op_arg);
+                code.bt(carry.cvt32(), 0);
+                code.cmc();
+                code.sbb(result, op_arg);
+            }
+        };
+        if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+            emit_sub_op(dops.op1.pinned_reg.changeBit(bitsize));
+        } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+            if (bitsize == 64) {
+                emit_sub_op(code.qword[code.r15 + dops.op1.guest_r15_off]);
+            } else {
+                emit_sub_op(code.dword[code.r15 + dops.op1.guest_r15_off]);
             }
         } else {
-            code.bt(carry.cvt32(), 0);
-            code.cmc();
-            code.sbb(result, *op_arg);
+            OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
+            op_arg.setBit(bitsize);
+            emit_sub_op(*op_arg);
         }
     }
 
@@ -1298,10 +1375,15 @@ void EmitX64::EmitSignedDiv64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dops = ctx.GetDirectOps(inst);
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
 
-    if (args[1].IsImmediate()) {
+    if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.and_(result, dops.op1.pinned_reg.cvt32());
+    } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.and_(result, dword[r15 + dops.op1.guest_r15_off]);
+    } else if (args[1].IsImmediate()) {
         const u32 op_arg = args[1].GetImmediateU32();
 
         code.and_(result, op_arg);
@@ -1317,10 +1399,15 @@ void EmitX64::EmitAnd32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dops = ctx.GetDirectOps(inst);
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
 
-    if (args[1].FitsInImmediateS32()) {
+    if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.and_(result, dops.op1.pinned_reg);
+    } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.and_(result, qword[r15 + dops.op1.guest_r15_off]);
+    } else if (args[1].FitsInImmediateS32()) {
         const u32 op_arg = u32(args[1].GetImmediateS32());
 
         code.and_(result, op_arg);
@@ -1402,10 +1489,15 @@ void EmitX64::EmitAndNot64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitEor32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dops = ctx.GetDirectOps(inst);
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
 
-    if (args[1].IsImmediate()) {
+    if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.xor_(result, dops.op1.pinned_reg.cvt32());
+    } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.xor_(result, dword[r15 + dops.op1.guest_r15_off]);
+    } else if (args[1].IsImmediate()) {
         const u32 op_arg = args[1].GetImmediateU32();
 
         code.xor_(result, op_arg);
@@ -1421,10 +1513,15 @@ void EmitX64::EmitEor32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitEor64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dops = ctx.GetDirectOps(inst);
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
 
-    if (args[1].FitsInImmediateS32()) {
+    if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.xor_(result, dops.op1.pinned_reg);
+    } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.xor_(result, qword[r15 + dops.op1.guest_r15_off]);
+    } else if (args[1].FitsInImmediateS32()) {
         const u32 op_arg = u32(args[1].GetImmediateS32());
 
         code.xor_(result, op_arg);
@@ -1440,10 +1537,15 @@ void EmitX64::EmitEor64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitOr32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dops = ctx.GetDirectOps(inst);
 
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
 
-    if (args[1].IsImmediate()) {
+    if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.or_(result, dops.op1.pinned_reg.cvt32());
+    } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.or_(result, dword[r15 + dops.op1.guest_r15_off]);
+    } else if (args[1].IsImmediate()) {
         const u32 op_arg = args[1].GetImmediateU32();
 
         code.or_(result, op_arg);
@@ -1459,10 +1561,15 @@ void EmitX64::EmitOr32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitOr64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dops = ctx.GetDirectOps(inst);
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
 
-    if (args[1].FitsInImmediateS32()) {
+    if (dops.op1.kind == EmitContext::DirectOpKind::Pinned) {
+        code.or_(result, dops.op1.pinned_reg);
+    } else if (dops.op1.kind == EmitContext::DirectOpKind::GuestMem) {
+        code.or_(result, qword[r15 + dops.op1.guest_r15_off]);
+    } else if (args[1].FitsInImmediateS32()) {
         const u32 op_arg = u32(args[1].GetImmediateS32());
 
         code.or_(result, op_arg);

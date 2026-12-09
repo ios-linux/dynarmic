@@ -131,6 +131,31 @@ struct EmitContext {
     void SetCheckBitZfOnly(const IR::Inst* inst) {
         check_bit_zf_only.insert(inst);
     }
+
+    // x86Sim Inv 171 (F1-P1-1): direct pinned-register and r15-relative guest-register operands
+    // for 2-op ALU/CMP and register-to-register A64SetX/W/SP moves (eliminates mov scratch, [r15+disp8]
+    // and mov scratch, *pinned; also enables direct 64-bit imm32 in EmitAdd/EmitSub).
+    enum class DirectOpKind : u8 { None, Pinned, GuestMem };
+    struct DirectOp {
+        DirectOpKind kind = DirectOpKind::None;
+        Xbyak::Reg64 pinned_reg{0};
+        std::ptrdiff_t guest_r15_off = 0;
+    };
+    struct DirectOpPair {
+        DirectOp op0;
+        DirectOp op1;
+    };
+    tsl::robin_map<const IR::Inst*, DirectOpPair> direct_ops;
+    DirectOpPair GetDirectOps(const IR::Inst* inst) const {
+        if (direct_ops.empty()) {
+            return {};
+        }
+        const auto it = direct_ops.find(inst);
+        return it != direct_ops.end() ? it->second : DirectOpPair{};
+    }
+    void SetDirectOps(const IR::Inst* inst, DirectOpPair pair) {
+        direct_ops.insert_or_assign(inst, pair);
+    }
 };
 
 using SharedLabel = std::shared_ptr<Xbyak::Label>;
