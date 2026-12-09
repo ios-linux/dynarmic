@@ -291,9 +291,11 @@ public:
             if (gen != rsb_invalidate_gen) {
                 rsb_invalidate_gen = gen;
                 jit_state.ResetRSB();
+                jit_state.ResetObjcImpCache();
             }
             jit_state.invalidate_gen_ptr = &shared->invalidate_gen;
             jit_state.rsb_gen = rsb_invalidate_gen;
+            jit_state.objc_imp_gen = rsb_invalidate_gen;
         }
         jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
 
@@ -938,6 +940,7 @@ private:
             }
 
             jit_state.ResetRSB();
+            jit_state.ResetObjcImpCache();
             if (invalidate_entire_cache) {
                 block_of_code.ClearCache();
                 emitter.ClearCache();

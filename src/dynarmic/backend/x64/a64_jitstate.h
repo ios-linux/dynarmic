@@ -28,7 +28,10 @@ struct A64JitState {
     // (x16-x30 and sp took a 4-byte displacement each); every r15-relative offset is JSO(field).
     static constexpr std::ptrdiff_t kR15Bias = 128;
 
-    A64JitState() { ResetRSB(); }
+    A64JitState() {
+        ResetRSB();
+        ResetObjcImpCache();
+    }
 
     std::array<u64, 31> reg{};
     u64 sp = 0;
@@ -104,6 +107,19 @@ struct A64JitState {
     // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe
     // that block code inlines (shared image code cannot embed it)
     std::uint32_t fd_mask = 0;
+
+    // x86Sim Inv 164: L1D-resident per-thread 128-entry (2 KiB) direct-mapped IMP cache for
+    // EmitInlineObjCMsgSend. Avoids L2/L3-missing 8 MiB shared FastDispatchTable lookups during
+    // ObjC-heavy UIKit/CoreAutoLayout bursts. Validated against *invalidate_gen_ptr like RSB.
+    static constexpr size_t ObjcImpCacheSize = 128;  // MUST be a power of 2.
+    std::uint64_t objc_imp_gen = 0;
+    alignas(16) std::array<std::uint64_t, ObjcImpCacheSize * 2> objc_imp_cache{};
+    void ResetObjcImpCache() {
+        for (size_t i = 0; i < ObjcImpCacheSize; i++) {
+            objc_imp_cache[i * 2] = 0xFFFFFFFFFFFFFFFFull;
+            objc_imp_cache[i * 2 + 1] = 0;
+        }
+    }
 };
 
 #ifdef _MSC_VER
