@@ -162,10 +162,37 @@ void EmitX64::EmitIsZero64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     ASSERT(args[1].IsImmediate());
+    const u8 bit = args[1].GetImmediateU8();
+    const auto opt = ctx.GetIsZeroOpt(inst);
+    if (opt.kind != EmitContext::IsZeroKind::None) {
+        switch (opt.kind) {
+        case EmitContext::IsZeroKind::DirectPinned:
+            if (bit < 32) {
+                code.test(opt.pinned_reg.cvt32(), u32(1u) << bit);
+            } else {
+                code.bt(opt.pinned_reg, bit);
+            }
+            return;
+        case EmitContext::IsZeroKind::DirectGuestReg:
+            code.test(code.byte[r15 + opt.guest_r15_off + static_cast<std::ptrdiff_t>(bit / 8)], u8(1u << (bit & 7)));
+            return;
+        case EmitContext::IsZeroKind::FlagsOnly: {
+            const Xbyak::Reg64 src = ctx.reg_alloc.UseGpr(args[0]);
+            if (bit < 32) {
+                code.test(src.cvt32(), u32(1u) << bit);
+            } else {
+                code.bt(src, bit);
+            }
+            return;
+        }
+        case EmitContext::IsZeroKind::None:
+            break;
+        }
+    }
+    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     // TODO: Flag optimization
-    code.bt(result, args[1].GetImmediateU8());
+    code.bt(result, bit);
     code.setc(result.cvt8());
     ctx.reg_alloc.DefineValue(inst, result);
 }
@@ -1641,6 +1668,19 @@ void EmitX64::EmitSignExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitSignExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dop = ctx.GetDirectOps(inst).op0;
+    if (dop.kind == EmitContext::DirectOpKind::Pinned) {
+        const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
+        code.movsxd(result, dop.pinned_reg.cvt32());
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+    if (dop.kind == EmitContext::DirectOpKind::GuestMem) {
+        const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
+        code.movsxd(result, dword[r15 + dop.guest_r15_off]);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     code.movsxd(result.cvt64(), result.cvt32());
     ctx.reg_alloc.DefineValue(inst, result);
@@ -1672,6 +1712,19 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto dop = ctx.GetDirectOps(inst).op0;
+    if (dop.kind == EmitContext::DirectOpKind::Pinned) {
+        const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
+        code.mov(result.cvt32(), dop.pinned_reg.cvt32());
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+    if (dop.kind == EmitContext::DirectOpKind::GuestMem) {
+        const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
+        code.mov(result.cvt32(), dword[r15 + dop.guest_r15_off]);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     code.mov(result.cvt32(), result.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
     ctx.reg_alloc.DefineValue(inst, result);

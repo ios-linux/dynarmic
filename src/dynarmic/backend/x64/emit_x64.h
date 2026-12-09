@@ -105,16 +105,17 @@ struct EmitContext {
         pinned_add_imms.insert_or_assign(inst, delta);
     }
 
-    // x86Sim Inv 171 (F1-P0-1): fuse single-use IsZero + SetCheckBit/SideExitIfBit directly to
-    // ZF-only test/cmp (eliminating sete + movzx + dead [rsp+check_bit] stack store).
+    // x86Sim Inv 171 (F1-P0-1) + Inv 172 (H2-1): fuse single-use IsZero/TestBit + SetCheckBit/SideExitIfBit
+    // directly to flag-only test/cmp/bt (eliminating sete/setc + movzx + dead [rsp+check_bit] stack store).
     enum class IsZeroKind : u8 { None, FlagsOnly, DirectPinned, DirectGuestReg };
+    enum class CheckBitFlag : u8 { None, ZfIsOne, ZfIsZero, CfIsOne };
     struct IsZeroOpt {
         IsZeroKind kind = IsZeroKind::None;
         Xbyak::Reg64 pinned_reg{0};
         std::ptrdiff_t guest_r15_off = 0;
     };
     tsl::robin_map<const IR::Inst*, IsZeroOpt> is_zero_opts;
-    tsl::robin_set<const IR::Inst*> check_bit_zf_only;
+    tsl::robin_map<const IR::Inst*, CheckBitFlag> check_bit_flags;
     IsZeroOpt GetIsZeroOpt(const IR::Inst* inst) const {
         if (is_zero_opts.empty()) {
             return {};
@@ -125,11 +126,15 @@ struct EmitContext {
     void SetIsZeroOpt(const IR::Inst* inst, IsZeroOpt opt) {
         is_zero_opts.insert_or_assign(inst, opt);
     }
-    bool IsCheckBitZfOnly(const IR::Inst* inst) const {
-        return !check_bit_zf_only.empty() && check_bit_zf_only.count(inst) > 0;
+    CheckBitFlag GetCheckBitFlag(const IR::Inst* inst) const {
+        if (check_bit_flags.empty()) {
+            return CheckBitFlag::None;
+        }
+        const auto it = check_bit_flags.find(inst);
+        return it != check_bit_flags.end() ? it->second : CheckBitFlag::None;
     }
-    void SetCheckBitZfOnly(const IR::Inst* inst) {
-        check_bit_zf_only.insert(inst);
+    void SetCheckBitFlag(const IR::Inst* inst, CheckBitFlag flag) {
+        check_bit_flags.insert_or_assign(inst, flag);
     }
 
     // x86Sim Inv 171 (F1-P1-1): direct pinned-register and r15-relative guest-register operands
@@ -238,8 +243,8 @@ protected:
     // x86Sim Perf 21: the host flags still are the guest NZCV just stored (SetNZCV of the flags captured right after
     // the last arithmetic, nothing emitted since): EmitCond branches on them directly
     bool host_flags_hold_nzcv = false;
-    // x86Sim Perf 22: ZF is the check bit just set (SetCheckBit of an IsZero emitted right before, nothing since)
-    bool host_zf_is_check_bit = false;
+    // x86Sim Perf 22 + Inv 172 (H2-1): live host flag holding the check bit from preceding IsZero/TestBit
+    EmitContext::CheckBitFlag host_check_bit_flag = EmitContext::CheckBitFlag::None;
 
     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
 
