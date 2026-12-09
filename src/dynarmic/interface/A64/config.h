@@ -416,6 +416,10 @@ struct UserConfig {
     /// fixed rel32 offset from code cache) so PopRSBHint/ObjcCallSiteIC/InlineObjCMsgSend use a single
     /// RIP-relative load instead of a 2-load pointer chase through A64JitState::invalidate_gen_ptr.
     std::uint64_t* external_invalidate_gen = nullptr;
+    /// x86Sim Inv 173 (H2-3b): optional fixed-address pointer slot (in FixedData, fixed rel32 offset
+    /// from code cache) populated with fast_dispatch_table.data() so EmitInlineFastDispatch and
+    /// EmitInlineObjCMsgSend load it via 7-byte RIP-relative mov instead of 10-byte movabs + AOT reloc.
+    void** external_fast_dispatch_table_ptr = nullptr;
 
     /// Internal use only
     bool very_verbose_debugging_output = false;

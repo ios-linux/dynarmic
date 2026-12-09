@@ -147,6 +147,18 @@ struct A64JitState {
     std::int32_t objc_site_miss_idx = -1;
     alignas(64) std::array<ObjcSiteICEntry, ObjcSiteICSize> objc_site_ic{};
 
+    // x86Sim Inv 173 (H2-3b): per-thread L1D-resident 256-entry (4 KiB) monomorphic indirect-branch
+    // (BLR/BR) call-site IC. Validated against *invalidate_gen_ptr; skips crc32 + XMM cross-domain
+    // moves + 8 MiB shared FastDispatchTable L2/L3 misses with zero code patching (100% AOT-safe).
+    static constexpr size_t BlrSiteICSize = 256;  // MUST be a power of 2.
+    struct alignas(16) BlrSiteICEntry {
+        std::uint64_t loc_desc = 0xFFFFFFFFFFFFFFFFull;
+        std::uint64_t host_ep = 0;
+    };
+    static_assert(sizeof(BlrSiteICEntry) == 16);
+    std::uint64_t blr_ic_gen = 0;
+    alignas(64) std::array<BlrSiteICEntry, BlrSiteICSize> blr_site_ic{};
+
     void ResetObjcImpCache() {
         for (size_t i = 0; i < ObjcImpCacheSize; i++) {
             objc_imp_cache[i * 2] = 0xFFFFFFFFFFFFFFFFull;
@@ -157,6 +169,10 @@ struct A64JitState {
             e.host_ep = 0;
         }
         objc_site_miss_idx = -1;
+        for (auto& e : blr_site_ic) {
+            e.loc_desc = 0xFFFFFFFFFFFFFFFFull;
+            e.host_ep = 0;
+        }
     }
 };
 

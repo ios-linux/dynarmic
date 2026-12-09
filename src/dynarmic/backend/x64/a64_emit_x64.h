@@ -176,6 +176,7 @@ public:
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
     /// x86Sim Inv 170 (E2): load shared invalidate_gen into dst (RIP-relative 1-load when external_invalidate_gen is in rel32 reach).
     void EmitLoadInvalidateGen(const Xbyak::Reg64& dst);
+    void EmitLoadFastDispatchTable(const Xbyak::Reg64& dst);
     // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
     void EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax);
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
@@ -254,6 +255,7 @@ protected:
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
+    const void* blr_ic_flush_stub = nullptr;
     // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitSharedPatchSite)
     const void* terminal_handler_store_pc_dispatch = nullptr;
     const void* terminal_handler_store_pc_return = nullptr;
