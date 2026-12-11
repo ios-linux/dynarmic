@@ -94,4 +94,54 @@ template u64 FPRoundInt<u16>(u16 op, FPCR fpcr, RoundingMode rounding, bool exac
 template u64 FPRoundInt<u32>(u32 op, FPCR fpcr, RoundingMode rounding, bool exact, FPSR& fpsr);
 template u64 FPRoundInt<u64>(u64 op, FPCR fpcr, RoundingMode rounding, bool exact, FPSR& fpsr);
 
+template<typename FPT, int intsize>
+static FPT FPRoundIntBounded(FPT op, FPCR fpcr, RoundingMode rounding, FPSR& fpsr) {
+    using Info = FPInfo<FPT>;
+    constexpr FPT limit = FPValue<FPT, false, intsize - 1, 1>();
+    constexpr FPT indefinite = Info::sign_mask | limit;
+
+    if ((op & Info::exponent_mask) == Info::exponent_mask) {
+        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
+        return indefinite;
+    }
+
+    // Invalid takes precedence over inexact if rounding crosses the limit.
+    // Keep an inexact result local until its integer range has been checked.
+    FPCR round_control = fpcr;
+    round_control.IXE(false);
+    FPSR round_status;
+    const FPT result = static_cast<FPT>(FPRoundInt(op, round_control, rounding, true, round_status));
+    const FPT magnitude = result & ~Info::sign_mask;
+    const bool inexact = round_status.IXC();
+    round_status.IXC(false);
+    fpsr = FPSR{fpsr.Value() | round_status.Value()};
+    if (magnitude > limit || result == limit) {
+        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
+        return indefinite;
+    }
+    if (inexact) {
+        FPProcessException(FPExc::Inexact, fpcr, fpsr);
+    }
+    return result;
+}
+
+template<typename FPT, int intsize, bool use_fpcr_rounding>
+static void FPRoundIntBoundedVector(FPRoundIntVector<FPT>& result, const FPRoundIntVector<FPT>& op, FPCR fpcr, FPSR& fpsr) {
+    const auto rounding = use_fpcr_rounding ? fpcr.RMode() : RoundingMode::TowardsZero;
+    for (size_t lane = 0; lane < result.size(); ++lane) {
+        result[lane] = FPRoundIntBounded<FPT, intsize>(op[lane], fpcr, rounding, fpsr);
+    }
+}
+
+template<typename FPT>
+FPRoundIntBoundedFn<FPT> GetFPRoundIntBoundedFn(bool int64, bool use_fpcr_rounding) {
+    if (int64) {
+        return use_fpcr_rounding ? FPRoundIntBoundedVector<FPT, 64, true> : FPRoundIntBoundedVector<FPT, 64, false>;
+    }
+    return use_fpcr_rounding ? FPRoundIntBoundedVector<FPT, 32, true> : FPRoundIntBoundedVector<FPT, 32, false>;
+}
+
+template FPRoundIntBoundedFn<u32> GetFPRoundIntBoundedFn<u32>(bool int64, bool use_fpcr_rounding);
+template FPRoundIntBoundedFn<u64> GetFPRoundIntBoundedFn<u64>(bool int64, bool use_fpcr_rounding);
+
 }  // namespace Dynarmic::FP

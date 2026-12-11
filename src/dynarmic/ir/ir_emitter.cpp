@@ -2806,6 +2806,13 @@ U128 IREmitter::FPVectorRoundInt(size_t esize, const U128& operand, FP::Rounding
     UNREACHABLE();
 }
 
+U128 IREmitter::FPVectorRoundIntBounded(size_t esize, const U128& operand, size_t intsize, bool use_fpcr_rounding) {
+    ASSERT(intsize == 32 || intsize == 64);
+    ASSERT(esize == 32 || esize == 64);
+    const auto opcode = esize == 32 ? Opcode::FPVectorRoundIntBounded32 : Opcode::FPVectorRoundIntBounded64;
+    return Inst<U128>(opcode, operand, Imm1(intsize == 64), Imm1(use_fpcr_rounding), Imm1(true));
+}
+
 U128 IREmitter::FPVectorRSqrtEstimate(size_t esize, const U128& a, bool fpcr_controlled) {
     switch (esize) {
     case 16:

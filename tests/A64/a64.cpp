@@ -13,6 +13,80 @@
 using namespace Dynarmic;
 using namespace oaknut::util;
 
+TEST_CASE("A64: FRINTTS rounds to a signed integer range", "[a64]") {
+    struct TestCase {
+        const char* name;
+        u32 instruction;
+        u32 fpcr;
+        Vector input;
+        Vector expected;
+        u32 fpsr;
+    };
+
+    // The source is V0, and V1 starts with every bit set to check that
+    // scalar and 64-bit vector forms clear the unused bits.
+    const TestCase cases[]{
+        {"FRINT32Z S: negative fractional zero", 0x1e284001, 0,
+         {0xbf400000, 0}, {0x80000000, 0}, 0x10},
+        {"FRINT32Z D: round before checking range", 0x1e684001, 0,
+         {0x41dffffffff00000, 0}, {0x41dfffffffc00000, 0}, 0x10},
+        {"FRINT32Z D: lower bound inclusive", 0x1e684001, 0,
+         {0xc1e0000000000000, 0}, {0xc1e0000000000000, 0}, 0},
+        {"FRINT32Z D: upper bound exclusive", 0x1e684001, 0,
+         {0x41e0000000000000, 0}, {0xc1e0000000000000, 0}, 1},
+        {"FRINT32Z D: quiet NaN", 0x1e684001, 0,
+         {0x7ff8000000000123, 0}, {0xc1e0000000000000, 0}, 1},
+        {"FRINT32Z D: signaling NaN", 0x1e684001, 0,
+         {0x7ff0000000000123, 0}, {0xc1e0000000000000, 0}, 1},
+        {"FRINT32Z D: subnormal rounds to signed zero", 0x1e684001, 0,
+         {0x8000000000000001, 0}, {0x8000000000000000, 0}, 0x10},
+        {"FRINT32Z D: flush subnormal input", 0x1e684001, 1u << 24,
+         {0x8000000000000001, 0}, {0x8000000000000000, 0}, 0x80},
+        {"FRINT32Z .2S: unused lanes do not raise exceptions", 0x0e21e801, 0,
+         {0xbf4000003fc00000, 0x7f8000007f800000}, {0x800000003f800000, 0}, 0x10},
+        {"FRINT32Z .4S: accumulate exception flags across lanes", 0x4e21e801, 0,
+         {0xbf4000003fc00000, 0x7f80000080000000},
+         {0x800000003f800000, 0xcf00000080000000}, 0x11},
+        {"FRINT32Z .2D: mixed valid and invalid lanes", 0x4e61e801, 0,
+         {0x3ff8000000000000, 0x7ff0000000000000},
+         {0x3ff0000000000000, 0xc1e0000000000000}, 0x11},
+        {"FRINT32X D: nearest ties to even", 0x1e68c001, 0,
+         {0x4004000000000000, 0}, {0x4000000000000000, 0}, 0x10},
+        {"FRINT32X D: directed rounding can overflow", 0x1e68c001, 1u << 22,
+         {0x41dffffffff00000, 0}, {0xc1e0000000000000, 0}, 1},
+        {"FRINT32X .2S: 32-bit upper bound", 0x2e21e801, 0,
+         {0x4f0000004f000000, 0}, {0xcf000000cf000000, 0}, 1},
+        {"FRINT64X S: 32-bit upper bound is representable", 0x1e29c001, 0,
+         {0x4f000000, 0}, {0x4f000000, 0}, 0},
+        {"FRINT64Z D: lower bound inclusive", 0x1e694001, 0,
+         {0xc3e0000000000000, 0}, {0xc3e0000000000000, 0}, 0},
+        {"FRINT64Z .4S: 64-bit upper bound", 0x4e21f801, 0,
+         {0x5f0000005f000000, 0}, {0xdf000000df000000, 0}, 1},
+        {"FRINT64X .2D: FPCR rounds both lanes toward negative infinity", 0x6e61f801, 2u << 22,
+         {0x4004000000000000, 0xc004000000000000},
+         {0x4000000000000000, 0xc008000000000000}, 0x10},
+        {"FRINT64X .2D: 32-bit upper bound is representable", 0x6e61f801, 0,
+         {0x41e0000000000000, 0}, {0x41e0000000000000, 0}, 0},
+    };
+
+    for (const auto& test : cases) {
+        INFO(test.name);
+        A64TestEnv env;
+        env.code_mem = {test.instruction, 0x14000000};  // B .
+        A64::Jit jit{A64::UserConfig{&env}};
+        jit.SetVector(0, test.input);
+        jit.SetVector(1, {~u64{0}, ~u64{0}});
+        jit.SetFpcr(test.fpcr);
+        jit.SetFpsr(2);  // Preserve a previously accumulated exception.
+        jit.SetPC(0);
+        env.ticks_left = 2;
+        jit.Run();
+        REQUIRE(jit.GetVector(1) == test.expected);
+        REQUIRE(jit.GetFpsr() == (test.fpsr | 2));
+        REQUIRE(jit.GetPC() == 4);
+    }
+}
+
 TEST_CASE("A64: ADD", "[a64]") {
     A64TestEnv env;
     A64::Jit jit{A64::UserConfig{&env}};

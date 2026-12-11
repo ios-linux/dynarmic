@@ -845,4 +845,34 @@ bool TranslatorVisitor::SHLL(bool Q, Imm<2> size, Vec Vn, Vec Vd) {
     return true;
 }
 
+static bool RoundToSignedIntegerRange(TranslatorVisitor& v, bool Q, bool sz, Vec Vn, Vec Vd, size_t intsize, bool use_fpcr_rounding) {
+    if (sz && !Q) {
+        return v.ReservedValue();
+    }
+
+    const size_t esize = sz ? 64 : 32;
+    const size_t datasize = Q ? 128 : 64;
+
+    const IR::U128 operand = v.V(datasize, Vn);
+    const IR::U128 result = v.ir.FPVectorRoundIntBounded(esize, operand, intsize, use_fpcr_rounding);
+    v.V(datasize, Vd, result);
+    return true;
+}
+
+bool TranslatorVisitor::FRINT32Z_1(bool Q, bool sz, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, Q, sz, Vn, Vd, 32, false);
+}
+
+bool TranslatorVisitor::FRINT32X_1(bool Q, bool sz, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, Q, sz, Vn, Vd, 32, true);
+}
+
+bool TranslatorVisitor::FRINT64Z_1(bool Q, bool sz, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, Q, sz, Vn, Vd, 64, false);
+}
+
+bool TranslatorVisitor::FRINT64X_1(bool Q, bool sz, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, Q, sz, Vn, Vd, 64, true);
+}
+
 }  // namespace Dynarmic::A64

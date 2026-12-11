@@ -1904,6 +1904,16 @@ void EmitX64::EmitFPVectorRoundInt64(EmitContext& ctx, IR::Inst* inst) {
     EmitFPVectorRoundInt<64>(code, ctx, inst);
 }
 
+void EmitX64::EmitFPVectorRoundIntBounded32(EmitContext& ctx, IR::Inst* inst) {
+    auto fn = FP::GetFPRoundIntBoundedFn<u32>(inst->GetArg(1).GetU1(), inst->GetArg(2).GetU1());
+    EmitTwoOpFallback<3>(code, ctx, inst, fn);
+}
+
+void EmitX64::EmitFPVectorRoundIntBounded64(EmitContext& ctx, IR::Inst* inst) {
+    auto fn = FP::GetFPRoundIntBoundedFn<u64>(inst->GetArg(1).GetU1(), inst->GetArg(2).GetU1());
+    EmitTwoOpFallback<3>(code, ctx, inst, fn);
+}
+
 template<size_t fsize>
 static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;

@@ -680,6 +680,18 @@ void EmitIR<IR::Opcode::FPVectorRoundInt64>(oaknut::CodeGenerator& code, EmitCon
 }
 
 template<>
+void EmitIR<IR::Opcode::FPVectorRoundIntBounded32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto fn = FP::GetFPRoundIntBoundedFn<u32>(inst->GetArg(1).GetU1(), inst->GetArg(2).GetU1());
+    EmitTwoOpFallback<3>(code, ctx, inst, fn);
+}
+
+template<>
+void EmitIR<IR::Opcode::FPVectorRoundIntBounded64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto fn = FP::GetFPRoundIntBoundedFn<u64>(inst->GetArg(1).GetU1(), inst->GetArg(2).GetU1());
+    EmitTwoOpFallback<3>(code, ctx, inst, fn);
+}
+
+template<>
 void EmitIR<IR::Opcode::FPVectorRSqrtEstimate16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     (void)code;
     (void)ctx;

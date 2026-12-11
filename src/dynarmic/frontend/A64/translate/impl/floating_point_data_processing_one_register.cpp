@@ -187,4 +187,32 @@ bool TranslatorVisitor::FRINTI_float(Imm<2> type, Vec Vn, Vec Vd) {
     return FloatingPointRoundToIntegral(*this, type, Vn, Vd, ir.current_location->FPCR().RMode(), false);
 }
 
+static bool RoundToSignedIntegerRange(TranslatorVisitor& v, Imm<2> type, Vec Vn, Vec Vd, size_t intsize, bool use_fpcr_rounding) {
+    if (type.Bit<1>()) {
+        return v.UnallocatedEncoding();
+    }
+
+    const size_t esize = type.Bit<0>() ? 64 : 32;
+    const IR::U128 operand = v.V(esize, Vn);
+    const IR::U128 result = v.ir.FPVectorRoundIntBounded(esize, operand, intsize, use_fpcr_rounding);
+    v.V(esize, Vd, result);
+    return true;
+}
+
+bool TranslatorVisitor::FRINT32Z_float(Imm<2> type, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, type, Vn, Vd, 32, false);
+}
+
+bool TranslatorVisitor::FRINT32X_float(Imm<2> type, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, type, Vn, Vd, 32, true);
+}
+
+bool TranslatorVisitor::FRINT64Z_float(Imm<2> type, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, type, Vn, Vd, 64, false);
+}
+
+bool TranslatorVisitor::FRINT64X_float(Imm<2> type, Vec Vn, Vec Vd) {
+    return RoundToSignedIntegerRange(*this, type, Vn, Vd, 64, true);
+}
+
 }  // namespace Dynarmic::A64

@@ -708,6 +708,8 @@ OPCODE(FPVectorRecipStepFused64,                            U128,           U128
 OPCODE(FPVectorRoundInt16,                                  U128,           U128,           U8,             U1,             U1              )
 OPCODE(FPVectorRoundInt32,                                  U128,           U128,           U8,             U1,             U1              )
 OPCODE(FPVectorRoundInt64,                                  U128,           U128,           U8,             U1,             U1              )
+OPCODE(FPVectorRoundIntBounded32,                           U128,           U128,           U1,             U1,             U1              )
+OPCODE(FPVectorRoundIntBounded64,                           U128,           U128,           U1,             U1,             U1              )
 OPCODE(FPVectorRSqrtEstimate16,                             U128,           U128,           U1                                              )
 OPCODE(FPVectorRSqrtEstimate32,                             U128,           U128,           U1                                              )
 OPCODE(FPVectorRSqrtEstimate64,                             U128,           U128,           U1                                              )
