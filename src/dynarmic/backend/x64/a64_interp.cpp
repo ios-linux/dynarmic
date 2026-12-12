@@ -595,6 +595,32 @@ struct Interp {
             return true;
         }
 
+        // ---- x86Sim: thread registers (every TSD access: errno, ARC, malloc, ObjC / Swift runtime) and ordered
+        // single-register loads / stores (LDAR / LDAPR / STLR, B/H/W/X): blocks with them ran here only up to them.
+        if ((insn & 0xFFFFFFE0) == 0xD53BD060 && s.tpidrro_el0_ptr) {  // MRS Xt, TPIDRRO_EL0
+            SetX(rd, *s.tpidrro_el0_ptr);
+            return true;
+        }
+        if ((insn & 0xFFFFFFE0) == 0xD53BD040 && s.tpidr_el0_ptr) {  // MRS Xt, TPIDR_EL0
+            SetX(rd, *s.tpidr_el0_ptr);
+            return true;
+        }
+        if ((insn & 0xFFFFFFE0) == 0xD51BD040 && s.tpidr_el0_ptr) {  // MSR TPIDR_EL0, Xt
+            *s.tpidr_el0_ptr = X(rd);
+            return true;
+        }
+        if ((insn & 0x3FFFFC00) == 0x08DFFC00 || (insn & 0x3FFFFC00) == 0x38BFC000) {  // LDAR, LDAPR
+            const unsigned bytes = 1u << Bits(insn, 31, 30);
+            const Val v = Load(XSP(rn), bytes);  // an x86 load is an acquire
+            Commit(v, bytes, false, rd, false, bytes == 8);
+            return true;
+        }
+        if ((insn & 0x3FFFFC00) == 0x089FFC00) {  // STLR
+            Store(XSP(rn), 1u << Bits(insn, 31, 30), false, rd);
+            std::atomic_thread_fence(std::memory_order_seq_cst);  // a later LDAR must not pass it (the JIT's xchg)
+            return true;
+        }
+
         // ---- NOP and barriers
         if (insn == 0xD503201F) return true;
         if ((insn & 0xFFFFF0FF) == 0xD50330BF || (insn & 0xFFFFF0FF) == 0xD503309F) {  // DMB, DSB
