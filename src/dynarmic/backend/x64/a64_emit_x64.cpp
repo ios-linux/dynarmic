@@ -60,6 +60,14 @@
 
 namespace Dynarmic::Backend::X64 {
 
+// x86sim: how far a block translated ahead of time (a jitcache file's or the static image's) is taken to reach. Those
+// files keep a block's guest start, not its length, so an invalidation of [first, last] used to drop only the blocks
+// that start in it: code written into the middle of a cached block (a patch of the runtime's own code, e.g.
+// libsimshim's) kept running its old translation. A block runs to its first branch; 4 KB (1024 instructions) covers
+// what compiled code has between branches. Too long only costs a retranslation of a neighbouring cached block, on
+// the rare write into cached code; JIT-translated blocks keep their exact ranges.
+constexpr u64 kCachedBlockReach = 4096;
+
 using namespace Xbyak::util;
 
 A64EmitContext::A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block)
@@ -4772,7 +4780,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         if (block_descriptors.insert({IR::LocationDescriptor{desc_v}, bd}).second) {
             lf_map.Set(desc_v, ep);
         }
-        const auto range = boost::icl::discrete_interval<u64>::closed(pc, pc + 3);
+        // the file keeps no guest length: the block is taken to reach kCachedBlockReach bytes (see there)
+        const auto range = boost::icl::discrete_interval<u64>::closed(pc, pc + kCachedBlockReach - 1);
         block_ranges.AddRange(range, desc);
         loaded++;
     }
@@ -5056,13 +5065,13 @@ void A64EmitX64::ClearCache() {
 bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
     auto locations = block_ranges.InvalidateRanges(ranges);
     if (static_image.active) {
-        // static blocks cover one guest insn [pc, pc+3], as block_ranges did for loaded blocks
+        // static blocks keep no guest length either: any whose start is within kCachedBlockReach before the range
         for (const auto& r : ranges) {
             const u64 first = boost::icl::first(r), last = boost::icl::last(r);
             if (last < first) {
                 continue;
             }
-            const u64 lo = first >= 3 ? first - 3 : 0;
+            const u64 lo = first >= kCachedBlockReach - 1 ? first - (kCachedBlockReach - 1) : 0;
             const u64 hi = last;
             const StaticImage::Block key{lo, 0, 0};
             for (const auto* b = std::lower_bound(static_image.blocks, static_image.blocks + static_image.n_blocks, key, StaticImage::BlockLess);
