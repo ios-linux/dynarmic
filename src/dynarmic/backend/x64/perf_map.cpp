@@ -44,9 +44,14 @@ void OpenFile() {
 }
 }  // anonymous namespace
 
+bool PerfMapEnabled() {
+    static const bool on = std::getenv("PERF_BUILDID_DIR") != nullptr;
+    return on;
+}
+
 namespace detail {
 void PerfMapRegister(const void* start, const void* end, std::string_view friendly_name) {
-    if (start == end) {
+    if (start == end || !PerfMapEnabled()) {
         // Nothing to register
         return;
     }
@@ -82,6 +87,10 @@ void PerfMapClear() {
 #else
 
 namespace Dynarmic::Backend::X64 {
+
+bool PerfMapEnabled() {
+    return false;
+}
 
 namespace detail {
 void PerfMapRegister(const void*, const void*, std::string_view) {}

@@ -11,6 +11,9 @@
 
 namespace Dynarmic::Backend::X64 {
 
+/// PERF_BUILDID_DIR is set (read once): a caller that builds a block's name skips that work when off.
+bool PerfMapEnabled();
+
 namespace detail {
 void PerfMapRegister(const void* start, const void* end, std::string_view friendly_name);
 }  // namespace detail
