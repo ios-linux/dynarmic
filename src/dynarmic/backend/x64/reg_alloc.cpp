@@ -555,8 +555,14 @@ HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) co
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
+    // x86Sim: the location it was last found in first (a value is in at most one location, so a hit is the answer);
+    // the search went through up to 96 locations for every argument of every instruction (~5% of translating).
+    if (const size_t hint = value->GetLocationHint(); hint < hostloc_info.size() && hostloc_info[hint].ContainsValue(value)) {
+        return static_cast<HostLoc>(hint);
+    }
     for (size_t i = 0; i < hostloc_info.size(); i++) {
         if (hostloc_info[i].ContainsValue(value)) {
+            value->SetLocationHint(static_cast<std::uint8_t>(i));
             return static_cast<HostLoc>(i);
         }
     }
@@ -570,6 +576,7 @@ void RegAlloc::DefineValueImpl(IR::Inst* def_inst, HostLoc host_loc) {
     ASSERT_MSG(!ValueLocation(def_inst), "def_inst has already been defined");
 #endif
     LocInfo(host_loc).AddValue(def_inst);
+    def_inst->SetLocationHint(static_cast<std::uint8_t>(host_loc));
 }
 
 void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
