@@ -4757,10 +4757,22 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             const CodePtr save_code_ptr = code.getCurr();
             patching = true;
             code.EnableWriting();
+            // Links are sorted by target, blocks by (PC, descriptor). For the unflagged targets
+            // these orders agree, and an exact match is the first block at that PC. Walk them
+            // together once. The high bits can reorder flagged targets, so look those up as before.
+            size_t next = 0;
             for (size_t i = 0; i < static_image.n_links; i++) {
                 const auto& l = static_image.links[i];
-                const size_t t = static_image.Index(l.target);
-                if (t < static_image.n_blocks) {
+                size_t t;
+                if (l.target == StaticImage::Pc(l.target)) {
+                    while (next < static_image.n_blocks && StaticImage::Pc(static_image.blocks[next].desc) < l.target) {
+                        ++next;
+                    }
+                    t = next;
+                } else {
+                    t = static_image.Index(l.target);
+                }
+                if (t < static_image.n_blocks && static_image.blocks[t].desc == l.target) {
                     PatchSite(static_cast<PatchInformation::Kind>(l.kind), begin + l.site_off, IR::LocationDescriptor{l.target}, begin + static_image.blocks[t].off);
                     linked++;
                 }
