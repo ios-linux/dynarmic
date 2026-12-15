@@ -693,7 +693,7 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
     // Pass 2b (Inv 171 F1-P0-1 + Inv 172 H2-1): fuse single-use IsZero/TestBit + A64SetCheckBit/A64SideExitIfBit
     // directly to flag-only test/cmp/bt (eliminating sete/setc + movzx + dead [rsp+check_bit] stack write).
     {
-        const auto term = block.GetTerminal();
+        const auto& term = block.TerminalRef();
         const bool term_is_check_bit = boost::get<IR::Term::CheckBit>(&term) != nullptr
             && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output;
         IR::Inst* prev = nullptr;
@@ -1022,7 +1022,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         std::puts(IR::DumpBlock(block).c_str());
     }
     if (aot_successors) {
-        CollectSuccessors(block.GetTerminal(), *aot_successors);
+        CollectSuccessors(block.TerminalRef(), *aot_successors);
         for (const auto& inst : block) {
             if (inst.GetOpcode() == IR::Opcode::PushRSB && inst.GetArg(0).IsImmediate()) {
                 aot_successors->push_back(inst.GetArg(0).GetU64());
@@ -1101,7 +1101,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     host_check_bit_flag = EmitContext::CheckBitFlag::None;
     host_rbx_holds_pc = false;
     set_pc_feeds_terminal = false;
-    const auto term_kind = block.GetTerminal();
+    const auto& term_kind = block.TerminalRef();
     const bool term_uses_pc_rbx = !conf.enable_cycle_counting && !conf.very_verbose_debugging_output
         && (boost::get<IR::Term::PopRSBHint>(&term_kind) != nullptr
             || boost::get<IR::Term::FastDispatchHint>(&term_kind) != nullptr);
@@ -1213,7 +1213,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         host_rbx_holds_pc = false;
     }
     block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
-    EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     host_flags_mode = HostFlagsMode::None;
     host_check_bit_flag = EmitContext::CheckBitFlag::None;
     host_rbx_holds_pc = false;

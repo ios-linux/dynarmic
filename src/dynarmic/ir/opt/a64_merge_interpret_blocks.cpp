@@ -26,18 +26,17 @@ void A64MergeInterpretBlocksPass(IR::Block& block, A64::UserCallbacks* cb) {
         if (!new_block.Instructions().empty())
             return false;
 
-        const IR::Terminal terminal = new_block.GetTerminal();
-        if (auto term = boost::get<IR::Term::Interpret>(&terminal)) {
+        if (auto term = boost::get<IR::Term::Interpret>(&new_block.TerminalRef())) {
             return term->next == location;
         }
 
         return false;
     };
 
+    if (!boost::get<IR::Term::Interpret>(&block.TerminalRef()))
+        return;
     IR::Terminal terminal = block.GetTerminal();
     auto term = boost::get<IR::Term::Interpret>(&terminal);
-    if (!term)
-        return;
 
     A64::LocationDescriptor location{term->next};
     size_t num_instructions = 1;

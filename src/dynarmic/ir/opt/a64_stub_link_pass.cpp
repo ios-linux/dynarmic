@@ -21,8 +21,7 @@ namespace Dynarmic::Optimization {
 // guarded: check bit = (loaded == expected), CheckBit{LinkBlock{expected}, FastDispatchHint}. A slot that changes
 // later (interposing, rebinding) takes the old path; nothing is assumed.
 void A64StubLinkPass(IR::Block& block, A64::UserCallbacks* cb) {
-    const IR::Terminal term = block.GetTerminal();
-    if (!boost::get<IR::Term::FastDispatchHint>(&term))
+    if (!boost::get<IR::Term::FastDispatchHint>(&block.TerminalRef()))
         return;
 
     IR::Inst* set_pc = nullptr;
