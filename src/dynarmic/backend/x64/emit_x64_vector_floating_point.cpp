@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <immintrin.h>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <tuple>
@@ -32,6 +33,8 @@
 #include "dynarmic/common/fp/fpsr.h"
 #include "dynarmic/common/fp/info.h"
 #include "dynarmic/common/fp/op.h"
+#include "dynarmic/common/fp/process_nan.h"
+#include "dynarmic/common/fp/unpacked.h"
 #include "dynarmic/common/fp/util.h"
 #include "dynarmic/common/lut_from_list.h"
 #include "dynarmic/interface/optimization_flags.h"
@@ -42,6 +45,12 @@ namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
 namespace mp = mcl::mp;
+
+// x86Sim: FP16 vector operations inline (see HalfInline); X86SIM_A64_FP16_INLINE=0 turns it off (tests flip it)
+bool g_fp16_inline = [] {
+    const char* e = std::getenv("X86SIM_A64_FP16_INLINE");
+    return !(e && e[0] == '0');
+}();
 
 namespace {
 
@@ -591,6 +600,386 @@ void EmitFourOpFallback(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Lam
     EmitFourOpFallbackWithoutRegAlloc(code, ctx, result, arg1, arg2, arg3, lambda, fpcr_controlled);
 
     ctx.reg_alloc.DefineValue(inst, result);
+}
+
+
+// x86Sim: FEAT_FP16 vector arithmetic (FADD, FSUB, FMUL, FMAX, FMIN, FMLA / FMLS, FCVTZS / FCVTZU, SCVTF / UCVTF on
+// .4h / .8h). Inline with F16C: halves widen to binary32 exactly (vcvtph2ps), the operation runs on eight lanes and
+// vcvtps2ph rounds to binary16 once more. That gives the correctly rounded half:
+//  - a sum, difference or product of two halves rounded to binary32 and then to binary16 equals its direct rounding
+//    (binary32 has 24 >= 2 * 11 + 2 bits, Figueroa); the product is even exact in binary32;
+//  - a fused multiply-add: the product of two halves is exact in binary32, the sum is rounded to odd in binary32
+//    (round to nearest, then TwoSum's exact error decides the last bit), and a value rounded to odd with 2 bits or more
+//    to spare rounds to the correctly rounded half, midpoints included;
+//  - a 16-bit integer is exact in binary32 (one rounding), and truncating the binary32 of a half truncates the half.
+// FPSR flags come from MXCSR as for binary32 code: vcvtps2ph raises PE / OE / UE where Arm raises IXC / OFC / UFC
+// (measured: 65504 < x < 65520 rounds to 65504 with PE only, as on Arm), except that x86 detects tininess after
+// rounding and Arm before. So lanes whose result can be tiny and inexact (products, fused multiply-adds: nonzero
+// results at or below 2^-14) take the slow path; a sum of halves below 2^-14 is exact. The slow path (also: NaN
+// operands or results, for Arm's NaN operand order and default NaN; infinite multiply-add sums; conversions out of
+// range) recomputes all lanes with
+// dynarmic's exact FP library (FPMulAdd, FPToFixed, FPRound, FPProcessNaNs), as does the whole operation when FPCR
+// asks for FZ16 or a rounding mode other than to nearest. The checks look at the binary32 values before vcvtps2ph, so
+// the fast attempt raises no flag the exact computation would not. F16C ignores MXCSR's FTZ / DAZ (FPCR.FZ; measured),
+// and the binary32 values involved are never denormal. X86SIM_A64_FP16_INLINE=0: every lane through the exact path.
+bool HalfInline(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled, bool needs_round_to_nearest) {
+    if (!g_fp16_inline || !fpcr_controlled || !code.HasHostFeature(HostFeature::AVX2 | HostFeature::F16C)) {
+        return false;
+    }
+    const FP::FPCR fpcr = ctx.FPCR(fpcr_controlled);
+    return !fpcr.FZ16() && (!needs_round_to_nearest || fpcr.RMode() == FP::RoundingMode::ToNearest_TieEven);
+}
+
+// the exact lanes: a + b * 1.0 is one rounding of a + b with FPAdd's NaN order and zero signs; a + b * -1.0 likewise
+// for a - b (a NaN b comes back unnegated, as from FPSub); a * b + 0 with the product's sign on the zero keeps an exact
+// zero product's sign in every rounding mode
+u16 HalfAdd(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    return FP::FPMulAdd<u16>(a, b, 0x3c00, fpcr, fpsr);
+}
+u16 HalfSub(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    return FP::FPMulAdd<u16>(a, b, 0xbc00, fpcr, fpsr);
+}
+u16 HalfMul(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    return FP::FPMulAdd<u16>(static_cast<u16>((a ^ b) & 0x8000), a, b, fpcr, fpsr);
+}
+// FPMax / FPMin: NaNs by FPProcessNaNs, zeros of both signs give +0 (max) / -0 (min), FZ16 flushes inputs (FPUnpack)
+template<bool is_max>
+u16 HalfMinMax(u16 a, u16 b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+    const auto [type1, sign1, value1] = FP::FPUnpack<u16>(a, fpcr, fpsr);
+    const auto [type2, sign2, value2] = FP::FPUnpack<u16>(b, fpcr, fpsr);
+    if (const auto r = FP::FPProcessNaNs<u16>(type1, type2, a, b, fpcr, fpsr)) {
+        return *r;
+    }
+    const auto real = [](FP::FPType type, bool sign, const FP::FPUnpacked& v) {
+        const double m = type == FP::FPType::Infinity ? std::numeric_limits<double>::infinity()
+                       : type == FP::FPType::Zero     ? 0.0
+                                                      : std::ldexp(static_cast<double>(v.mantissa), v.exponent - static_cast<int>(FP::normalized_point_position));
+        return sign ? -m : m;
+    };
+    const double x = real(type1, sign1, value1), y = real(type2, sign2, value2);
+    const bool first = is_max ? x > y : x < y;
+    const FP::FPType type = first ? type1 : type2;
+    if (type == FP::FPType::Infinity) {
+        return FP::FPInfo<u16>::Infinity(first ? sign1 : sign2);
+    }
+    if (type == FP::FPType::Zero) {
+        return FP::FPInfo<u16>::Zero(is_max ? (sign1 && sign2) : (sign1 || sign2));
+    }
+    return FP::FPRound<u16>(first ? value1 : value2, fpcr, fpsr);
+}
+// FixedToFP: zero is +0, anything else x / 2^fbits rounded once
+template<bool unsigned_>
+u16 HalfFromFixed(u16 x, size_t fbits, FP::FPCR fpcr, FP::RoundingMode rounding, FP::FPSR& fpsr) {
+    if (x == 0) {
+        return 0;
+    }
+    const bool sign = !unsigned_ && (x & 0x8000) != 0;
+    const u64 magnitude = sign ? static_cast<u64>(0x10000 - x) : static_cast<u64>(x);
+    return FP::FPRound<u16>(FP::ToNormalized(sign, -static_cast<int>(fbits), magnitude), fpcr, rounding, fpsr);
+}
+
+// the slow path of an inline operation, out of line: emit_call recomputes every lane through the exact fallback
+template<typename EmitCall>
+void DeferHalfSlowPath(BlockOfCode& code, EmitContext& ctx, SharedLabel slow, SharedLabel end, Xbyak::Xmm result, EmitCall emit_call) {
+    ctx.deferred_emits.emplace_back([=, &code, &ctx] {
+        code.L(*slow);
+        code.vzeroupper();
+        code.sub(rsp, 8);
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+        emit_call();
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+        code.add(rsp, 8);
+        code.jmp(*end, code.T_NEAR);
+    });
+}
+
+Xbyak::Ymm ScratchYmm(EmitContext& ctx) {
+    return Xbyak::Ymm(ctx.reg_alloc.ScratchXmm().getIdx());
+}
+
+enum class HalfArith {
+    Add,
+    Sub,
+    Mul,
+};
+
+template<HalfArith op>
+void EmitFPVectorHalfArith(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    constexpr auto fallback = [](VectorArray<u16>& result, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+        for (size_t i = 0; i < result.size(); i++) {
+            if constexpr (op == HalfArith::Add) {
+                result[i] = HalfAdd(a[i], b[i], fpcr, fpsr);
+            } else if constexpr (op == HalfArith::Sub) {
+                result[i] = HalfSub(a[i], b[i], fpcr, fpsr);
+            } else {
+                result[i] = HalfMul(a[i], b[i], fpcr, fpsr);
+            }
+        }
+    };
+
+    const bool fpcr_controlled = inst->GetArg(2).GetU1();
+    if (!HalfInline(code, ctx, fpcr_controlled, true)) {
+        EmitThreeOpFallback(code, ctx, inst, fallback);
+        return;
+    }
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Ymm f = ScratchYmm(ctx);
+    const Xbyak::Ymm t = ScratchYmm(ctx);
+    SharedLabel slow = GenSharedLabel(), end = GenSharedLabel();
+
+    code.vcvtph2ps(f, a);
+    code.vcvtph2ps(t, b);
+    if constexpr (op == HalfArith::Add) {
+        code.vaddps(f, f, t);
+    } else if constexpr (op == HalfArith::Sub) {
+        code.vsubps(f, f, t);
+    } else {
+        code.vmulps(f, f, t);
+    }
+    if constexpr (op == HalfArith::Mul) {
+        // nonzero products below 2^-14 (exact in binary32): |f|'s bits in [1, 0x387fffff], i.e. |f| + 0x7fffffff
+        // below 0xb87fffff as signed integers
+        const Xbyak::Ymm u = ScratchYmm(ctx);
+        code.vpslld(u, f, 1);
+        code.vpsrld(u, u, 1);
+        code.vpbroadcastd(t, code.BConst<32>(dword, 0x7fffffff));
+        code.vpaddd(u, u, t);
+        code.vpbroadcastd(t, code.BConst<32>(dword, 0xb87fffff));
+        code.vpcmpgtd(u, t, u);
+        code.vcmpunordps(t, f, f);
+        code.vpor(t, t, u);
+    } else {
+        code.vcmpunordps(t, f, f);
+    }
+    code.vptest(t, t);
+    code.jnz(*slow, code.T_NEAR);
+    code.vcvtps2ph(result, f, 0b000);  // to nearest, ties to even (HalfInline checked FPCR.RMode)
+    code.L(*end);
+    code.vzeroupper();
+
+    DeferHalfSlowPath(code, ctx, slow, end, result, [=, &code, &ctx] {
+        EmitThreeOpFallbackWithoutRegAlloc(code, ctx, result, a, b, fallback, true);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+template<bool is_max>
+void EmitFPVectorHalfMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    constexpr auto fallback = [](VectorArray<u16>& result, const VectorArray<u16>& a, const VectorArray<u16>& b, FP::FPCR fpcr, FP::FPSR& fpsr) {
+        for (size_t i = 0; i < result.size(); i++) {
+            result[i] = HalfMinMax<is_max>(a[i], b[i], fpcr, fpsr);
+        }
+    };
+
+    const bool fpcr_controlled = inst->GetArg(2).GetU1();
+    if (!HalfInline(code, ctx, fpcr_controlled, false)) {
+        EmitThreeOpFallback(code, ctx, inst, fallback);
+        return;
+    }
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Xmm t = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Address non_sign = code.BConst<16>(xword, 0x7fff);
+    const Xbyak::Address infinity = code.BConst<16>(xword, 0x7c00);
+    SharedLabel slow = GenSharedLabel(), end = GenSharedLabel();
+
+    // NaN lanes (|x|'s bits above infinity's) take the slow path; otherwise no flags (FPMax / FPMin of numbers)
+    code.vpand(t, a, non_sign);
+    code.vpcmpgtw(t, t, infinity);
+    code.vpand(result, b, non_sign);
+    code.vpcmpgtw(result, result, infinity);
+    code.vpor(t, t, result);
+    code.vptest(t, t);
+    code.jnz(*slow, code.T_NEAR);
+    // sign-magnitude to two's-complement order (x ^ ((x >> 15) & 0x7fff): -0 just below +0), signed max / min,
+    // and back (the map is its own inverse)
+    code.vpsraw(t, a, 15);
+    code.vpand(t, t, non_sign);
+    code.vpxor(t, t, a);
+    code.vpsraw(result, b, 15);
+    code.vpand(result, result, non_sign);
+    code.vpxor(result, result, b);
+    if constexpr (is_max) {
+        code.vpmaxsw(result, result, t);
+    } else {
+        code.vpminsw(result, result, t);
+    }
+    code.vpsraw(t, result, 15);
+    code.vpand(t, t, non_sign);
+    code.vpxor(result, result, t);
+    code.L(*end);
+
+    DeferHalfSlowPath(code, ctx, slow, end, result, [=, &code, &ctx] {
+        EmitThreeOpFallbackWithoutRegAlloc(code, ctx, result, a, b, fallback, true);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+void EmitFPVectorMulAdd16Inline(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    constexpr auto fallback = [](VectorArray<u16>& result, const VectorArray<u16>& addend, const VectorArray<u16>& op1, const VectorArray<u16>& op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
+        for (size_t i = 0; i < result.size(); i++) {
+            result[i] = FP::FPMulAdd<u16>(addend[i], op1[i], op2[i], fpcr, fpsr);
+        }
+    };
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Xmm addend = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(args[1]);
+    const Xbyak::Xmm op2 = ctx.reg_alloc.UseXmm(args[2]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Ymm c = ScratchYmm(ctx);
+    const Xbyak::Ymm p = ScratchYmm(ctx);
+    const Xbyak::Ymm q = ScratchYmm(ctx);
+    const Xbyak::Ymm s = ScratchYmm(ctx);
+    const Xbyak::Ymm t = ScratchYmm(ctx);
+    const Xbyak::Ymm u = ScratchYmm(ctx);
+    SharedLabel slow = GenSharedLabel(), end = GenSharedLabel();
+
+    code.vcvtph2ps(c, addend);
+    code.vcvtph2ps(p, op1);
+    code.vcvtph2ps(q, op2);
+    code.vmulps(p, p, q);  // exact (11 x 11 bits, no underflow)
+    code.vaddps(s, p, c);  // p * q + addend rounded once to binary32
+    // slow lanes: nonzero |s| <= 2^-14 (|s|'s bits in [1, 0x38800000]: + 0x7fffffff, below 0xb8800000 as signed
+    // integers), infinite or NaN (bits above 0x7f7fffff); checked before TwoSum, whose s - c of an infinity would raise
+    // a spurious IE
+    code.vpslld(t, s, 1);
+    code.vpsrld(t, t, 1);
+    code.vpbroadcastd(u, code.BConst<32>(dword, 0x7f7fffff));
+    code.vpcmpgtd(u, t, u);
+    code.vpbroadcastd(q, code.BConst<32>(dword, 0x7fffffff));
+    code.vpaddd(t, t, q);
+    code.vpbroadcastd(q, code.BConst<32>(dword, 0xb8800000));
+    code.vpcmpgtd(q, q, t);
+    code.vpor(t, u, q);
+    code.vptest(t, t);
+    code.jnz(*slow, code.T_NEAR);
+    // round to odd: s is the nearest binary32; TwoSum (Knuth) gives e = (p + c) - s exactly. An inexact s with an even
+    // significand moves one ulp toward p + c, so it is the odd binary32 of the two around p + c. Rounding that to
+    // binary16 (24 >= 11 + 2 bits) gives the correctly rounded half (Boldo and Melquiond), midpoints included. TwoSum's
+    // operations are exact when s is (a' = p, b' = c, e = 0) and when s is not, vaddps already raised PE, which Arm
+    // raises too (p + c is not even a binary32); every value is a multiple of 2^-48, never a binary32 denormal.
+    code.vsubps(q, s, c);  // a' = s - c
+    code.vsubps(t, s, q);  // b' = s - a'
+    code.vsubps(q, p, q);  // da = p - a'
+    code.vsubps(t, c, t);  // db = c - b'
+    code.vaddps(q, q, t);  // e = da + db
+    code.vxorps(t, t, t);
+    code.vcmpps(p, q, t, 0x0c);  // e != 0 (NEQ_OQ)
+    code.vpslld(t, s, 31);
+    code.vpsrad(t, t, 31);      // odd significand
+    code.vpandn(p, t, p);       // inexact and even
+    code.vpxor(t, s, q);
+    code.vpsrad(t, t, 31);      // -1 when e's sign is not s's, else 0
+    code.vpbroadcastd(q, code.BConst<32>(dword, 1));
+    code.vpor(t, t, q);         // -1 / +1: one ulp toward p + c
+    code.vpand(t, t, p);
+    code.vpaddd(s, s, t);
+    code.vcvtps2ph(result, s, 0b000);
+    code.L(*end);
+    code.vzeroupper();
+
+    DeferHalfSlowPath(code, ctx, slow, end, result, [=, &code, &ctx] {
+        EmitFourOpFallbackWithoutRegAlloc(code, ctx, result, addend, op1, op2, fallback, true);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+// FCVTZS / FCVTZU (fbits 0, toward zero): lanes out of range (unsigned: not in (-1, 65536); signed: not in (-32769,
+// 32768)) or NaN take the slow path (Arm saturates with IOC and no IXC); in range vcvttps2dq raises PE when inexact
+template<bool unsigned_, typename Fallback>
+void EmitFPVectorToFixed16Inline(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Fallback fallback) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+    const Xbyak::Ymm f = ScratchYmm(ctx);
+    const Xbyak::Ymm t = ScratchYmm(ctx);
+    const Xbyak::Ymm u = ScratchYmm(ctx);
+    SharedLabel slow = GenSharedLabel(), end = GenSharedLabel();
+
+    code.vcvtph2ps(f, a);
+    code.vpbroadcastd(u, code.BConst<32>(dword, unsigned_ ? 0xbf800000 : 0xc7000100));  // -1.0 / -32769.0
+    code.vcmpps(t, f, u, 0x1a);                                                          // NGT_UQ
+    code.vpbroadcastd(u, code.BConst<32>(dword, unsigned_ ? 0x47800000 : 0x47000000));  // 65536.0 / 32768.0
+    code.vcmpps(u, f, u, 0x15);                                                          // NLT_UQ
+    code.vorps(t, t, u);
+    code.vptest(t, t);
+    code.jnz(*slow, code.T_NEAR);
+    code.vcvttps2dq(f, f);
+    code.vextracti128(Xbyak::Xmm(t.getIdx()), f, 1);
+    if constexpr (unsigned_) {
+        code.vpackusdw(result, Xbyak::Xmm(f.getIdx()), Xbyak::Xmm(t.getIdx()));
+    } else {
+        code.vpackssdw(result, Xbyak::Xmm(f.getIdx()), Xbyak::Xmm(t.getIdx()));
+    }
+    code.L(*end);
+    code.vzeroupper();
+
+    DeferHalfSlowPath(code, ctx, slow, end, result, [=, &code, &ctx] {
+        EmitTwoOpFallbackWithoutRegAlloc(code, ctx, result, a, fallback, true);
+    });
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+// SCVTF / UCVTF: fbits 0 and round to nearest inline (the integer is exact in binary32, vcvtps2ph rounds it once and
+// raises PE, or OE + PE from 65520 up, as Arm does); anything else per lane with FPRound
+template<bool unsigned_>
+void EmitFPVectorFromFixed16(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    const size_t fbits = inst->GetArg(1).GetU8();
+    const auto rounding = static_cast<FP::RoundingMode>(inst->GetArg(2).GetU8());
+    const bool fpcr_controlled = inst->GetArg(3).GetU1();
+
+    if (fbits == 0 && rounding == FP::RoundingMode::ToNearest_TieEven && HalfInline(code, ctx, fpcr_controlled, true)) {
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        const Xbyak::Ymm f = ScratchYmm(ctx);
+        if constexpr (unsigned_) {
+            code.vpmovzxwd(f, a);
+        } else {
+            code.vpmovsxwd(f, a);
+        }
+        code.vcvtdq2ps(f, f);
+        code.vcvtps2ph(result, f, 0b000);
+        code.vzeroupper();
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
+
+    using fbits_list = mp::lift_sequence<std::make_index_sequence<17>>;
+    using rounding_list = mp::list<
+        mp::lift_value<FP::RoundingMode::ToNearest_TieEven>,
+        mp::lift_value<FP::RoundingMode::TowardsPlusInfinity>,
+        mp::lift_value<FP::RoundingMode::TowardsMinusInfinity>,
+        mp::lift_value<FP::RoundingMode::TowardsZero>,
+        mp::lift_value<FP::RoundingMode::ToNearest_TieAwayFromZero>>;
+
+    static const auto lut = Common::GenerateLookupTableFromList(
+        []<typename I>(I) {
+            return std::pair{
+                mp::lower_to_tuple_v<I>,
+                Common::FptrCast(
+                    [](VectorArray<u16>& output, const VectorArray<u16>& input, FP::FPCR fpcr, FP::FPSR& fpsr) {
+                        constexpr size_t fbits = mp::get<0, I>::value;
+                        constexpr FP::RoundingMode rounding_mode = mp::get<1, I>::value;
+
+                        for (size_t i = 0; i < output.size(); ++i) {
+                            output[i] = HalfFromFixed<unsigned_>(input[i], fbits, fpcr, rounding_mode, fpsr);
+                        }
+                    })};
+        },
+        mp::cartesian_product<fbits_list, rounding_list>{});
+
+    EmitTwoOpFallback<3>(code, ctx, inst, lut.at(std::make_tuple(fbits, rounding)));
 }
 
 }  // anonymous namespace
@@ -1471,6 +1860,13 @@ template<size_t fsize>
 void EmitFPVectorMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
+    if constexpr (fsize == 16) {
+        if (HalfInline(code, ctx, inst->GetArg(3).GetU1(), true) && code.HasHostFeature(HostFeature::FMA)) {
+            EmitFPVectorMulAdd16Inline(code, ctx, inst);
+            return;
+        }
+    }
+
     const auto fallback_fn = [](VectorArray<FPT>& result, const VectorArray<FPT>& addend, const VectorArray<FPT>& op1, const VectorArray<FPT>& op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
         if constexpr (fsize == 16) {
             if (g_vector_half_fma && VectorHalfMulAdd(result, addend, op1, op2, fpcr, fpsr)) {
@@ -2329,6 +2725,13 @@ void EmitFPVectorToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         },
         mp::cartesian_product<fbits_list, rounding_list>{});
 
+    if constexpr (fsize == 16) {
+        if (fbits == 0 && rounding == FP::RoundingMode::TowardsZero && HalfInline(code, ctx, fpcr_controlled, false)) {
+            EmitFPVectorToFixed16Inline<unsigned_>(code, ctx, inst, lut.at(std::make_tuple(fbits, rounding)));
+            return;
+        }
+    }
+
     EmitTwoOpFallback<3>(code, ctx, inst, lut.at(std::make_tuple(fbits, rounding)));
 }
 
@@ -2354,6 +2757,35 @@ void EmitX64::EmitFPVectorToUnsignedFixed32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitFPVectorToUnsignedFixed64(EmitContext& ctx, IR::Inst* inst) {
     EmitFPVectorToFixed<64, true>(code, ctx, inst);
+}
+
+// x86Sim: FEAT_FP16 vector operations (see HalfInline)
+void EmitX64::EmitFPVectorAdd16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorHalfArith<HalfArith::Add>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorSub16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorHalfArith<HalfArith::Sub>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorMul16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorHalfArith<HalfArith::Mul>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorMax16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorHalfMinMax<true>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorMin16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorHalfMinMax<false>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorFromSignedFixed16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorFromFixed16<false>(code, ctx, inst);
+}
+
+void EmitX64::EmitFPVectorFromUnsignedFixed16(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPVectorFromFixed16<true>(code, ctx, inst);
 }
 
 }  // namespace Dynarmic::Backend::X64

@@ -446,6 +446,31 @@ bool TranslatorVisitor::FCVTXN_2(bool Q, bool sz, Vec Vn, Vec Vd) {
     return true;
 }
 
+// x86Sim: FEAT_FP16 FCVTZS / FCVTZU / SCVTF / UCVTF (vector, integer, .4h / .8h)
+bool TranslatorVisitor::FCVTZS_int_3(bool Q, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    V(datasize, Vd, ir.FPVectorToSignedFixed(16, V(datasize, Vn), 0, FP::RoundingMode::TowardsZero));
+    return true;
+}
+
+bool TranslatorVisitor::FCVTZU_int_3(bool Q, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    V(datasize, Vd, ir.FPVectorToUnsignedFixed(16, V(datasize, Vn), 0, FP::RoundingMode::TowardsZero));
+    return true;
+}
+
+bool TranslatorVisitor::SCVTF_int_3(bool Q, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    V(datasize, Vd, ir.FPVectorFromSignedFixed(16, V(datasize, Vn), 0, ir.current_location->FPCR().RMode()));
+    return true;
+}
+
+bool TranslatorVisitor::UCVTF_int_3(bool Q, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    V(datasize, Vd, ir.FPVectorFromUnsignedFixed(16, V(datasize, Vn), 0, ir.current_location->FPCR().RMode()));
+    return true;
+}
+
 bool TranslatorVisitor::FCVTZS_int_4(bool Q, bool sz, Vec Vn, Vec Vd) {
     return FloatConvertToInteger(*this, Q, sz, Vn, Vd, Signedness::Signed, FP::RoundingMode::TowardsZero);
 }

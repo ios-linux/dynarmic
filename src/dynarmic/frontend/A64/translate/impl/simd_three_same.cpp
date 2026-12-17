@@ -685,6 +685,48 @@ bool TranslatorVisitor::FMLA_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
     return true;
 }
 
+// x86Sim: FEAT_FP16 FADD / FSUB / FMUL / FMAX / FMIN (vector, .4h / .8h), on the 16-bit IR operations (the x64 emitter
+// computes them with F16C: emit_x64_vector_floating_point.cpp)
+bool TranslatorVisitor::FADD_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    const IR::U128 operand1 = V(datasize, Vn);
+    const IR::U128 operand2 = V(datasize, Vm);
+    V(datasize, Vd, ir.FPVectorAdd(16, operand1, operand2));
+    return true;
+}
+
+bool TranslatorVisitor::FSUB_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    const IR::U128 operand1 = V(datasize, Vn);
+    const IR::U128 operand2 = V(datasize, Vm);
+    V(datasize, Vd, ir.FPVectorSub(16, operand1, operand2));
+    return true;
+}
+
+bool TranslatorVisitor::FMUL_vec_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    const IR::U128 operand1 = V(datasize, Vn);
+    const IR::U128 operand2 = V(datasize, Vm);
+    V(datasize, Vd, ir.FPVectorMul(16, operand1, operand2));
+    return true;
+}
+
+bool TranslatorVisitor::FMAX_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    const IR::U128 operand1 = V(datasize, Vn);
+    const IR::U128 operand2 = V(datasize, Vm);
+    V(datasize, Vd, ir.FPVectorMax(16, operand1, operand2));
+    return true;
+}
+
+bool TranslatorVisitor::FMIN_1(bool Q, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t datasize = Q ? 128 : 64;
+    const IR::U128 operand1 = V(datasize, Vn);
+    const IR::U128 operand2 = V(datasize, Vm);
+    V(datasize, Vd, ir.FPVectorMin(16, operand1, operand2));
+    return true;
+}
+
 bool TranslatorVisitor::FMLA_vec_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
     if (sz && !Q) {
         return ReservedValue();

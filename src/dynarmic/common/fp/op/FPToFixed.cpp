@@ -39,7 +39,29 @@ u64 FPToFixed(size_t ibits, FPT op, size_t fbits, bool unsigned_, FPCR fpcr, Rou
     }
 
     if (sign && unsigned_) {
-        FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
+        // x86Sim: Arm rounds first, then saturates: a negative value that rounds to zero gives 0 with IXC only
+        // (FCVTZU of -0.5), one that rounds to -1 or below gives 0 with IOC. |value| * 2^fbits is in [2^e, 2^(e+1)).
+        const int e = value.exponent + static_cast<int>(fbits);
+        const bool half = e == -1 && value.mantissa == (u64{1} << normalized_point_position);
+        bool to_zero = false;
+        switch (rounding) {
+        case RoundingMode::ToNearest_TieEven:
+            to_zero = e < -1 || half;
+            break;
+        case RoundingMode::ToNearest_TieAwayFromZero:
+            to_zero = e < -1;
+            break;
+        case RoundingMode::TowardsPlusInfinity:
+        case RoundingMode::TowardsZero:
+            to_zero = e < 0;
+            break;
+        case RoundingMode::TowardsMinusInfinity:
+            to_zero = false;
+            break;
+        case RoundingMode::ToOdd:
+            UNREACHABLE();
+        }
+        FPProcessException(to_zero ? FPExc::Inexact : FPExc::InvalidOp, fpcr, fpsr);
         return 0;
     }
 

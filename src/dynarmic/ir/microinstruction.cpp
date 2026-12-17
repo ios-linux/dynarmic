@@ -366,6 +366,7 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
     case Opcode::FPFixedS32ToDouble:
     case Opcode::FPFixedS64ToDouble:
     case Opcode::FPFixedS64ToSingle:
+    case Opcode::FPVectorAdd16:
     case Opcode::FPVectorAdd32:
     case Opcode::FPVectorAdd64:
     case Opcode::FPVectorDiv32:
@@ -373,17 +374,22 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
     case Opcode::FPVectorEqual16:
     case Opcode::FPVectorEqual32:
     case Opcode::FPVectorEqual64:
+    case Opcode::FPVectorFromSignedFixed16:
     case Opcode::FPVectorFromSignedFixed32:
     case Opcode::FPVectorFromSignedFixed64:
+    case Opcode::FPVectorFromUnsignedFixed16:
     case Opcode::FPVectorFromUnsignedFixed32:
     case Opcode::FPVectorFromUnsignedFixed64:
     case Opcode::FPVectorGreater32:
     case Opcode::FPVectorGreater64:
     case Opcode::FPVectorGreaterEqual32:
     case Opcode::FPVectorGreaterEqual64:
+    case Opcode::FPVectorMul16:
     case Opcode::FPVectorMul32:
     case Opcode::FPVectorMul64:
     case Opcode::FPVectorMulAdd16:
+    case Opcode::FPVectorMin16:
+    case Opcode::FPVectorMax16:
     case Opcode::FPVectorMulAdd32:
     case Opcode::FPVectorMulAdd64:
     case Opcode::FPVectorPairedAddLower32:
@@ -409,6 +415,7 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
     case Opcode::FPVectorRSqrtStepFused64:
     case Opcode::FPVectorSqrt32:
     case Opcode::FPVectorSqrt64:
+    case Opcode::FPVectorSub16:
     case Opcode::FPVectorSub32:
     case Opcode::FPVectorSub64:
     case Opcode::FPVectorToSignedFixed16:
