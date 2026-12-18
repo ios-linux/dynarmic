@@ -254,10 +254,9 @@ bool Argument::IsInMemory() const {
     return HostLocIsSpill(*reg_alloc.ValueLocation(value.GetInst()));
 }
 
-RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order)
-        : gpr_order(std::move(gpr_order))
-        , xmm_order(std::move(xmm_order))
-        , hostloc_info(NonSpillHostLocCount + SpillCount)
+RegAlloc::RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order)
+        : gpr_order(gpr_order)
+        , xmm_order(xmm_order)
         , code(code) {}
 
 RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {

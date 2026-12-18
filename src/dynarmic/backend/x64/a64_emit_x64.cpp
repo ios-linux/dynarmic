@@ -118,6 +118,21 @@ A64EmitX64::FastDispatchStorage::~FastDispatchStorage() {
 
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
+    default_gpr_order = any_gpr;
+    if (this->conf.page_table) {
+        default_gpr_order.erase(std::find(default_gpr_order.begin(), default_gpr_order.end(), HostLoc::R14));
+    }
+    if (this->conf.fastmem_pointer && !FastmemUnchecked(this->conf)) {
+        default_gpr_order.erase(std::find(default_gpr_order.begin(), default_gpr_order.end(), HostLoc::R13));
+    }
+    const HostLoc pinned_hosts[4] = {HostLoc::R12, HostLoc::R13, HostLoc::R14, HostLoc::RBP};
+    for (size_t i = 0; i < 4; i++) {
+        if (this->conf.pinned_regs[i] >= 0) {
+            if (auto it = std::find(default_gpr_order.begin(), default_gpr_order.end(), pinned_hosts[i]); it != default_gpr_order.end()) {
+                default_gpr_order.erase(it);
+            }
+        }
+    }
     atomic_patch_sites = conf.shared_translations;
     if (conf.external_fast_dispatch_table_ptr) {
         *conf.external_fast_dispatch_table_ptr = fast_dispatch_table.data();
@@ -346,15 +361,11 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
 
     // Pass 0 (forward): track per-pinned-register write versions for safe direct [rbp/r13/r14 + disp32]
     // addressing and in-place `lea *p, [*p + s32]` on pinned A64SetSP / A64SetX.
-    struct PinnedGetInfo {
-        int slot;
-        u32 ver;
-        bool is32 = false;
-    };
+    fold_scratch.clear();
     std::array<u32, 4> pinned_ver{0, 0, 0, 0};
-    tsl::robin_map<IR::Inst*, PinnedGetInfo> get_info;
-    std::vector<IR::Inst*> get_list;
-    tsl::robin_map<IR::Inst*, std::array<u32, 4>> inst_ver;
+    auto& get_info = fold_scratch.get_info;
+    auto& get_list = fold_scratch.get_list;
+    auto& inst_ver = fold_scratch.inst_ver;
     for (auto& inst_ref : block) {
         IR::Inst* inst = &inst_ref;
         switch (inst->GetOpcode()) {
@@ -462,12 +473,6 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
 
     // Pass 1 (reverse): find Add64/Sub64 immediate-offset nodes AND SIB Add64(base, idx<<s) nodes
     // whose every consumer is a foldable memory op (or pinned SetSP/SetX for immediate offsets).
-    struct SibCandidate {
-        IR::Inst* base;
-        IR::Inst* idx;
-        IR::Inst* lsl_inst;
-        u8 scale;
-    };
     auto match_lsl = [](IR::Inst* inst) -> std::optional<std::pair<IR::Inst*, u8>> {
         if (inst->GetOpcode() != IR::Opcode::LogicalShiftLeft64 || inst->HasAssociatedPseudoOperation()) {
             return std::nullopt;
@@ -506,13 +511,13 @@ void A64EmitX64::FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block)
         return SibCandidate{i0, i1, nullptr, 1};
     };
 
-    tsl::robin_map<IR::Inst*, size_t> foldable_uses;
-    tsl::robin_map<IR::Inst*, size_t> mem_only_uses;
-    tsl::robin_set<IR::Inst*> can_erase;
-    tsl::robin_map<IR::Inst*, SibCandidate> sib_candidates;
-    std::vector<IR::Inst*> erase_order;
-    std::vector<IR::Inst*> sib_erase_order;
-    std::vector<IR::Inst*> lsl_erase_order;
+    auto& foldable_uses = fold_scratch.foldable_uses;
+    auto& mem_only_uses = fold_scratch.mem_only_uses;
+    auto& can_erase = fold_scratch.can_erase;
+    auto& sib_candidates = fold_scratch.sib_candidates;
+    auto& erase_order = fold_scratch.erase_order;
+    auto& sib_erase_order = fold_scratch.sib_erase_order;
+    auto& lsl_erase_order = fold_scratch.lsl_erase_order;
     for (auto it = block.rbegin(); it != block.rend(); ++it) {
         IR::Inst* inst = &*it;
         if (is_foldable_mem(inst)) {
@@ -1041,27 +1046,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         code.DisableWriting();
     };
 
-    const std::vector<HostLoc> gpr_order = [this] {
-        std::vector<HostLoc> gprs{any_gpr};
-        if (conf.page_table) {
-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R14));
-        }
-        if (conf.fastmem_pointer && !FastmemUnchecked(conf)) {
-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R13));
-        }
-        // Perf 14: pinned guest registers own r12/r13/r14
-        const HostLoc pinned_hosts[4] = {HostLoc::R12, HostLoc::R13, HostLoc::R14, HostLoc::RBP};
-        for (size_t i = 0; i < 4; i++) {
-            if (conf.pinned_regs[i] >= 0) {
-                if (auto it = std::find(gprs.begin(), gprs.end(), pinned_hosts[i]); it != gprs.end()) {
-                    gprs.erase(it);
-                }
-            }
-        }
-        return gprs;
-    }();
-
-    RegAlloc reg_alloc{code, gpr_order, any_xmm};
+    RegAlloc reg_alloc{code, default_gpr_order, any_xmm};
     if (const auto p = PinnedHost(32)) {
         nzcv_pinned = p->cvt32();
     }
@@ -1370,7 +1355,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         // against *invalidate_gen_ptr), falling back to the 2-way shared FastDispatchTable on miss
         // and refilling L1 (+ per-call-site monomorphic IC when entered from a direct BL miss).
         EmitStaticLocationDescriptor(location, rax);
-        Xbyak::Label imp_l1_flush, imp_l1_miss, imp_fd_way1, imp_fd_hit, imp_fd_miss, imp_flush_loop, site_flush_loop;
+        Xbyak::Label imp_l1_flush, imp_l1_miss, imp_fd_way1, imp_fd_hit, imp_fd_miss, imp_flush_loop;
         Xbyak::Label ic_populate_and_jmp, ic_skip_pop;
         EmitLoadInvalidateGen(rcx);
         code.cmp(rcx, qword[r15 + JSO(objc_imp_gen)]);
@@ -1402,15 +1387,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         code.add(rdi, 16);
         code.dec(ecx);
         code.jnz(imp_flush_loop);
-        // Also flush per-thread call-site IC entries so stale host_eps are never reused.
-        code.xor_(eax, eax);
-        code.lea(rdi, ptr[r15 + JSO(objc_site_ic)]);
-        code.mov(ecx, u32(A64JitState::ObjcSiteICSize));
-        code.L(site_flush_loop);
-        code.mov(qword[rdi], rax);
-        code.add(rdi, u32(sizeof(A64JitState::ObjcSiteICEntry)));
-        code.dec(ecx);
-        code.jnz(site_flush_loop);
+        // ObjcSiteICEntry carries its own per-entry `gen` field (in existing 24 B padding), so
+        // stale call-site entries self-invalidate lazily without a 32 KiB per-thread L1D flush storm.
         code.mov(edx, ebx);
         code.shr(edx, 2);
         code.mov(eax, ebx);
@@ -1454,6 +1432,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
             code.mov(qword[rdi + offsetof(A64JitState::ObjcSiteICEntry, bucket_ptr)], r10);
             code.mov(qword[rdi + offsetof(A64JitState::ObjcSiteICEntry, stored_imp)], r11);
             code.mov(qword[rdi + offsetof(A64JitState::ObjcSiteICEntry, host_ep)], rax);
+            code.mov(rcx, qword[r15 + JSO(objc_imp_gen)]);
+            code.mov(qword[rdi + offsetof(A64JitState::ObjcSiteICEntry, gen)], rcx);
             code.L(ic_skip_pop);
         }
         code.jmp(rax);
@@ -6166,8 +6146,8 @@ void A64EmitX64::EmitObjcCallSiteIC(IR::LocationDescriptor initial_location, boo
     code.cmp(rax, qword[r15 + ic_off + offsetof(A64JitState::ObjcSiteICEntry, stored_imp)]);
     code.jne(ic_miss, Near);                                 // catches in-place swizzle
     EmitLoadInvalidateGen(rcx);
-    code.cmp(rcx, qword[r15 + JSO(objc_imp_gen)]);
-    code.jne(ic_miss, Near);                                 // catches JIT invalidation
+    code.cmp(rcx, qword[r15 + ic_off + offsetof(A64JitState::ObjcSiteICEntry, gen)]);
+    code.jne(ic_miss, Near);                                 // catches JIT invalidation per-entry without 32 KiB flush
     if (is_super2) {
         StoreGuestX(0, r9);                                  // x0 = super->receiver
     }
@@ -6421,6 +6401,7 @@ void A64EmitX64::EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc
         code.L(ic_flush);
         code.call(blr_ic_flush_stub);
         code.L(ic_miss);
+        Xbyak::Label fd_hit;
         EmitLoadFastDispatchTable(rsi);
         code.mov(rdx, rbx);
         code.crc32(rdx, rsi);
@@ -6429,13 +6410,21 @@ void A64EmitX64::EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc
         code.movq(rax, xmm0);
         code.not_(rax);
         code.cmp(rbx, rax);
+        code.je(fd_hit);
+        code.xor_(edx, 16);
+        code.movdqa(xmm0, xword[rsi + rdx]);
+        code.movq(rax, xmm0);
+        code.not_(rax);
+        code.cmp(rbx, rax);
         code.jne(terminal_handler_fast_dispatch_hint);
+        code.L(fd_hit);
         code.pextrq(rax, xmm0, 1);
         code.mov(qword[r15 + ic_off], rbx);
         code.mov(qword[r15 + ic_off + 8], rax);
         code.jmp(rax);
         return;
     }
+    Xbyak::Label fd_hit;
     EmitLoadFastDispatchTable(rsi);
     code.mov(rdx, rbx);
     code.crc32(rdx, rsi);
@@ -6444,7 +6433,14 @@ void A64EmitX64::EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc
     code.movq(rax, xmm0);
     code.not_(rax);
     code.cmp(rbx, rax);
+    code.je(fd_hit);
+    code.xor_(edx, 16);
+    code.movdqa(xmm0, xword[rsi + rdx]);
+    code.movq(rax, xmm0);
+    code.not_(rax);
+    code.cmp(rbx, rax);
     code.jne(terminal_handler_fast_dispatch_hint);
+    code.L(fd_hit);
     code.pextrq(rax, xmm0, 1);
     code.jmp(rax);
 }

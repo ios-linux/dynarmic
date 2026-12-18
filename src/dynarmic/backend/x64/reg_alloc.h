@@ -18,6 +18,7 @@
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/hostloc.h"
 #include "dynarmic/backend/x64/oparg.h"
+#include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/value.h"
@@ -108,7 +109,7 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order);
+    explicit RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order);
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     void RegisterPseudoOperation(IR::Inst* inst);
@@ -156,8 +157,8 @@ public:
 private:
     friend struct Argument;
 
-    std::vector<HostLoc> gpr_order;
-    std::vector<HostLoc> xmm_order;
+    std::span<const HostLoc> gpr_order;
+    std::span<const HostLoc> xmm_order;
     bool* host_call_flag = nullptr;
 
     HostLoc SelectARegister(std::span<const HostLoc> desired_locations) const;
@@ -179,7 +180,7 @@ private:
     void SpillRegister(HostLoc loc);
     HostLoc FindFreeSpill() const;
 
-    std::vector<HostLocInfo> hostloc_info;
+    std::array<HostLocInfo, NonSpillHostLocCount + SpillCount> hostloc_info;
     // x86Sim: the locations LocInfo() handed out for writing since the last EndOfAllocScope(), which releases only
     // those (ReleaseAll() of an untouched one changes nothing): it walked all 96 (16 GPRs, 16 XMMs, 64 spill slots)
     // after every IR instruction, ~5% of translating.

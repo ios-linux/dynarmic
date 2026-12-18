@@ -141,7 +141,8 @@ struct A64JitState {
         std::uint64_t cache_word = 0;  // [8]  *(cls + 0x10) (buckets_ptr | (mask << 48))
         std::uint64_t bucket_ptr = 0;  // [16] exact pointer to matching bucket in buckets
         std::uint64_t stored_imp = 0;  // [24] raw bucket->imp (imp ^ cls)
-        std::uint64_t host_ep = 0;     // [32] translated x86-64 entrypoint of IMP (under objc_imp_gen)
+        std::uint64_t host_ep = 0;     // [32] translated x86-64 entrypoint of IMP
+        std::uint64_t gen = 0;         // [40] invalidate_gen when entry was populated (avoids 32 KiB L1D flush storm)
     };
     static_assert(sizeof(ObjcSiteICEntry) == 64);
     std::int32_t objc_site_miss_idx = -1;
@@ -167,6 +168,7 @@ struct A64JitState {
         for (auto& e : objc_site_ic) {
             e.cls = 0;
             e.host_ep = 0;
+            e.gen = 0;
         }
         objc_site_miss_idx = -1;
         for (auto& e : blr_site_ic) {

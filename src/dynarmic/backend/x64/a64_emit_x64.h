@@ -335,6 +335,45 @@ protected:
     FakeCall FastmemCallback(u64 rip);
     void FoldFastmemDisplacements(A64EmitContext& ctx, IR::Block& block);
 
+    // Precomputed per-emitter GPR allocation order & reusable FoldFastmemDisplacements scratch
+    // (eliminates 12 per-block heap allocations/frees during cold JIT translation).
+    std::vector<HostLoc> default_gpr_order;
+    struct PinnedGetInfo {
+        int slot;
+        u32 ver;
+        bool is32 = false;
+    };
+    struct SibCandidate {
+        IR::Inst* base;
+        IR::Inst* idx;
+        IR::Inst* lsl_inst;
+        u8 scale;
+    };
+    struct FoldScratch {
+        tsl::robin_map<IR::Inst*, PinnedGetInfo> get_info;
+        std::vector<IR::Inst*> get_list;
+        tsl::robin_map<IR::Inst*, std::array<u32, 4>> inst_ver;
+        tsl::robin_map<IR::Inst*, size_t> foldable_uses;
+        tsl::robin_map<IR::Inst*, size_t> mem_only_uses;
+        tsl::robin_set<IR::Inst*> can_erase;
+        tsl::robin_map<IR::Inst*, SibCandidate> sib_candidates;
+        std::vector<IR::Inst*> erase_order;
+        std::vector<IR::Inst*> sib_erase_order;
+        std::vector<IR::Inst*> lsl_erase_order;
+        void clear() {
+            get_info.clear();
+            get_list.clear();
+            inst_ver.clear();
+            foldable_uses.clear();
+            mem_only_uses.clear();
+            can_erase.clear();
+            sib_candidates.clear();
+            erase_order.clear();
+            sib_erase_order.clear();
+            lsl_erase_order.clear();
+        }
+    } fold_scratch;
+
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
     template<std::size_t bitsize, auto callback>
