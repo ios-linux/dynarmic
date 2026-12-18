@@ -127,6 +127,8 @@ public:
 
     /// Gets the terminal instruction for this basic block.
     Terminal GetTerminal() const;
+    /// x86Sim: the terminal without a copy (a copy of an If / CheckBit allocates)
+    const Terminal& TerminalRef() const { return terminal; }
     /// Sets the terminal instruction for this basic block.
     void SetTerminal(Terminal term);
     /// Replaces the terminal instruction for this basic block.

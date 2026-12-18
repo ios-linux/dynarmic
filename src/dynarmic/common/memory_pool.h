@@ -38,6 +38,7 @@ private:
 
     size_t object_size;
     size_t slab_size;
+    size_t initial_bytes = 0;
     size_t max_slab_size;
     char* current_slab;
     char* current_ptr;
