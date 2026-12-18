@@ -2316,3 +2316,102 @@ TEST_CASE("A64: SQABS", "[a64]") {
     CHECK(jit.GetVector(13) == Vector{0x763E4B7043BC0AC5, 0x5FDD5D671D399E2});
     CHECK(FP::FPSR{(uint32_t)jit.GetRegister(13)}.QC() == 0);
 }
+
+#if defined(MCL_ARCHITECTURE_X86_64)
+namespace Dynarmic::Backend::X64 {
+extern bool g_fp16_inline;
+}
+#endif
+
+TEST_CASE("A64: FEAT_FP16 vector inline matches exact fallback", "[a64]") {
+    auto pack_h = [](std::array<u16, 8> h) -> Vector {
+        u64 lo = static_cast<u64>(h[0]) | (static_cast<u64>(h[1]) << 16) | (static_cast<u64>(h[2]) << 32) | (static_cast<u64>(h[3]) << 48);
+        u64 hi = static_cast<u64>(h[4]) | (static_cast<u64>(h[5]) << 16) | (static_cast<u64>(h[6]) << 32) | (static_cast<u64>(h[7]) << 48);
+        return {lo, hi};
+    };
+
+    // Exercise normal, subnormal, -0/+0, inf, NaN, tiny-inexact product, midpoint FMLA, and out-of-range conversions.
+    const std::array<Vector, 4> inputs = {
+        pack_h({0x3c00, 0xbc00, 0x0000, 0x8000, 0x0001, 0x7bff, 0x7c00, 0x7e01}),  // 1, -1, +0, -0, min_sub, max_norm, +inf, qNaN
+        pack_h({0x4000, 0x3800, 0x8000, 0x0000, 0x0400, 0x3c01, 0xfc00, 0x3555}),  // 2, 0.5, -0, +0, 2^-14, 1+2^-10, -inf, ~1/3
+        pack_h({0x3c00, 0x0001, 0xb800, 0x4200, 0x8001, 0x7bfe, 0x4500, 0xc900}),  // 1, min_sub, -0.5, 3, -min_sub, max-ulp, 5, -10
+        pack_h({0x0000, 0x0001, 0xffff, 0x8000, 0x7fff, 0x00ff, 0xff00, 0x1234}),  // integer lanes for SCVTF/UCVTF
+    };
+
+    // v0..v3 inputs -> v4..v17 outputs (8h and 4h forms):
+    //   FADD.8h   v4,  v0, v1   (0x4e411404)
+    //   FSUB.8h   v5,  v0, v1   (0x4ec11405)
+    //   FMUL.8h   v6,  v0, v1   (0x6e411c06)
+    //   FMUL.8h   v7,  v0, v2.h[3] (0x4f029807)
+    //   FMLA.8h   v8,  v0, v1   (0x4e410c08)  (initial v8 = v2)
+    //   FMLS.8h   v9,  v0, v1   (0x4ec10c09)  (initial v9 = v2)
+    //   FMAX.8h   v10, v0, v1   (0x4e41340a)
+    //   FMIN.8h   v11, v0, v1   (0x4ec1340b)
+    //   SCVTF.8h  v12, v3       (0x4e79d86c)
+    //   UCVTF.8h  v13, v3       (0x6e79d86d)
+    //   FCVTZS.8h v14, v2       (0x4ef9b84e)
+    //   FCVTZU.8h v15, v2       (0x6ef9b84f)
+    //   FADD.4h   v16, v0, v1   (0x0e411410)
+    //   FMUL.4h   v17, v1, v2   (0x2e421c31)
+    const std::vector<u32> program = {
+        0x4e411404,
+        0x4ec11405,
+        0x6e411c06,
+        0x4f029807,
+        0x4e410c08,
+        0x4ec10c09,
+        0x4e41340a,
+        0x4ec1340b,
+        0x4e79d86c,
+        0x6e79d86d,
+        0x4ef9b84e,
+        0x6ef9b84f,
+        0x0e411410,
+        0x2e421c31,
+        0x14000000,  // B .
+    };
+
+    auto run_once = [&](bool use_inline, u32 fpcr) {
+        struct Out {
+            std::array<Vector, 18> v;
+            u32 fpsr;
+        };
+#if defined(MCL_ARCHITECTURE_X86_64)
+        const bool saved = Dynarmic::Backend::X64::g_fp16_inline;
+        Dynarmic::Backend::X64::g_fp16_inline = use_inline;
+#else
+        (void)use_inline;
+#endif
+        A64TestEnv env;
+        env.code_mem = program;
+        A64::Jit jit{A64::UserConfig{&env}};
+        for (size_t i = 0; i < inputs.size(); i++) {
+            jit.SetVector(i, inputs[i]);
+        }
+        jit.SetVector(8, inputs[2]);
+        jit.SetVector(9, inputs[2]);
+        jit.SetFpcr(fpcr);
+        jit.SetFpsr(0);
+        env.ticks_left = program.size() - 1;
+        jit.Run();
+        Out out{};
+        for (size_t i = 0; i < 18; i++) {
+            out.v[i] = jit.GetVector(i);
+        }
+        out.fpsr = jit.GetFpsr();
+#if defined(MCL_ARCHITECTURE_X86_64)
+        Dynarmic::Backend::X64::g_fp16_inline = saved;
+#endif
+        return out;
+    };
+
+    for (u32 fpcr : {0x00000000u, 0x02000000u /* DN */, 0x00080000u /* FZ16 */}) {
+        const auto exact = run_once(false, fpcr);
+        const auto fast = run_once(true, fpcr);
+        for (size_t reg = 4; reg < 18; reg++) {
+            INFO("fpcr=" << std::hex << fpcr << " reg=v" << std::dec << reg);
+            CHECK(fast.v[reg] == exact.v[reg]);
+        }
+        CHECK(fast.fpsr == exact.fpsr);
+    }
+}

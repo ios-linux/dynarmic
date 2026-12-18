@@ -681,7 +681,7 @@ u16 HalfFromFixed(u16 x, size_t fbits, FP::FPCR fpcr, FP::RoundingMode rounding,
 // the slow path of an inline operation, out of line: emit_call recomputes every lane through the exact fallback
 template<typename EmitCall>
 void DeferHalfSlowPath(BlockOfCode& code, EmitContext& ctx, SharedLabel slow, SharedLabel end, Xbyak::Xmm result, EmitCall emit_call) {
-    ctx.deferred_emits.emplace_back([=, &code, &ctx] {
+    ctx.deferred_emits.emplace_back([=, &code] {
         code.L(*slow);
         code.vzeroupper();
         code.sub(rsp, 8);
