@@ -45,7 +45,7 @@ Pool::~Pool() {
     // The first slab (slabs[0], or current_slab when there is only one) goes back to the thread's cache
     char* first = slabs.empty() ? current_slab : slabs[0];
     auto& c = t_slab_cache;
-    if (first && !c.dead && c.n < SlabCache::kMax) {
+    if (first && initial_bytes > 0 && !c.dead && c.n < SlabCache::kMax) {
         c.bytes[c.n] = initial_bytes;
         c.slabs[c.n++] = first;
     } else {
@@ -61,7 +61,7 @@ Pool::~Pool() {
 
 void* Pool::Alloc() {
     if (remaining == 0) {
-        if (!current_slab) {
+        if (!current_slab && initial_bytes > 0) {
             auto& c = t_slab_cache;
             for (size_t i = c.n; i-- > 0;) {
                 if (c.bytes[i] == initial_bytes) {
@@ -73,7 +73,7 @@ void* Pool::Alloc() {
                     break;
                 }
             }
-            if (!current_slab) {
+            if (!current_slab && initial_bytes > 0) {
                 AllocateNewSlab();
             }
             void* ret = static_cast<void*>(current_ptr);
